@@ -155,6 +155,9 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     solver_relayout_pair_cost,
     prefix_lx_contraction_axis,
     prefix_lx_gather_source,
+    local_lx_subrange_source,
+    local_lx_subrange_geometry,
+    local_lx_subrange_certificate,
     work_division_from_view,
 )
 from torch_spyre._inductor.cost_model import CostParams
@@ -1158,8 +1161,8 @@ class ScratchpadAllocator:
                 # re-anchors that clone after the whole counted loop instead, so
                 # only the plan clears this refusal.
                 return "graph output mutated after production"
-        # A prefix read is legal only through the same guaranteed full-buffer
-        # gather used for a back gap. Keep every other partial read in HBM.
+        # Partial reads need either the existing full-buffer prefix gather or
+        # a certified local read into an already present compact materializer.
         prefix_gather = (
             config.lx_planner_relayout
             and not config.ktir_emitter
@@ -1175,7 +1178,11 @@ class ScratchpadAllocator:
                 )
             )
         )
-        if buffer_not_read_in_full(graph, name) and not prefix_gather:
+        if (
+            buffer_not_read_in_full(graph, name)
+            and not prefix_gather
+            and not local_lx_subrange_source(graph, name, uses)
+        ):
             return "partial/offset read"
         if division_is_fixed and ncores.get(name, -1) < 0:
             reason = ncores_reasons.get(name, "core div mismatch")
@@ -3930,7 +3937,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             assert buffer.chosen_division is not None
             partition = buffer.core_divisions[buffer.chosen_division].output_partition
             applied = ceil_div(get_device_size_in_bytes(device_layout), partition)
-            priced = ceil_div(buffer.size, partition * tiling.output_tile_count)
+            priced = buffer.per_core_size(buffer.chosen_division)
             if applied < priced:
                 logger.debug(
                     "%s: applied per-core footprint %d bytes under tiling %s is "
@@ -4863,6 +4870,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             write_dep, read_dep, prod_coords, cons_coords, prod_space, cons_space = (
                 context
             )
+            local_subrange = (
+                local_lx_subrange_geometry(graph, parent_op, consumer_op) is not None
+            )
             parent_divs = divisions[parent]
             # Same per-candidate view screens as _cd_parent_matches: the source
             # gets LX-pinned exactly like a matched producer, so the same
@@ -4960,6 +4970,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         # Uniform tail gaps apply only to a full K row. A K
                         # split would require ragged ownership/offset support.
                         continue
+                    if (
+                        local_subrange
+                        and local_lx_subrange_certificate(
+                            graph, parent_op, consumer_op, cv, cv
+                        )
+                        is None
+                    ):
+                        continue
                     if _candidate_tiled(consumer_divs[j]):
                         continue
                     ncores = parent_divs[i].cores_used
@@ -4985,7 +5003,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # the unsplit-K reader's view was checked independently.
                     copy_coords, copy_space, copy_frame = (
                         (prod_coords, prod_space, "prod")
-                        if padded_axis is not None
+                        if padded_axis is not None or local_subrange
                         else (cons_coords, cons_space, "cons")
                     )
                     src_division = _projected(pv, copy_coords, copy_space, copy_frame)

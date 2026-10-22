@@ -31,12 +31,16 @@ from torch._inductor.ir import (
     MutationLayoutSHOULDREMOVE,
     Operation,
     Pointwise,
+    Scatter,
 )
 from torch_spyre._C import ElementArrangement
 
 from .. import config
 from ..core_mapping import (
+    certify_dense_subrange_transfer,
+    DenseSubrangeTransfer,
     core_mappings_equal,
+    local_subrange_byte_offset,
     owner_slots,
     partition_lx_size_bytes,
     _loop_regions,
@@ -44,14 +48,15 @@ from ..core_mapping import (
     _MAX_EXACT_DIRECT_AXIS_POINTS,
     _MAX_EXACT_OWNERSHIP_POINTS,
     _EVALUATION_ERRORS,
+    _MAX_SHUFFLE_FANIN,
     select_unique_partition_division,
     transfer_edges,
 )
 from ..cost_model import CostParams, relayout_ns
 from ..dump_cost_model import relayout_cost_features
-from ..ir import FixedTiledLayout
+from ..ir import FixedTiledLayout, SpyreConstantFallback
 from ..logging_utils import get_inductor_logger
-from ..op_spec import TensorWorkDivision
+from ..op_spec import TensorArg, TensorWorkDivision
 from ..padding import is_restickify_op
 from ..pass_utils import (
     PerCoreView,
@@ -59,7 +64,10 @@ from ..pass_utils import (
     _per_core_view_on_buf,
     commit_tensor_work_division,
     completed_reduction_split_on_buf,
+    indirect_info_from_op,
     iteration_space_from_op,
+    iteration_space_with_splits,
+    make_iteration_space_ownership,
     op_read_writes,
     try_device_coordinates,
 )
@@ -68,18 +76,7 @@ from .utils import _op_num_cores, storage_has_single_writer
 logger = get_inductor_logger("lx_relayout")
 _DESTINATION_PREFIX = "__spyre_lx_relayout__"
 _REGISTRY = "_spyre_lx_relayout_copies"
-# The current shuffle lowering can need one mandatory L3LU address-bound
-# register per incoming fragment. There are eight LBRs on Spyre. Deeptools
-# does not common these values per core for fully global programs, so a
-# larger gather can fail register initialization even when individual cores
-# need fewer distinct values. Apply this conservative bound before placement.
-_MAX_SHUFFLE_FANIN = 8
-# Largest governing split the solver may be offered for a GROUPED movement (a
-# gather into a replicated view, a broadcast onto more cores): the splits it was
-# offered before the relayout law was re-measured. The law is fitted on
-# permutations; a gather into a matmul's replicated operand measured 1.8-16x
-# above it at every split from 4 to 32, so no grouped split is added before
-# grouped movements have a measured price of their own.
+# Largest governing split the solver may be offered for a GROUPED movement.
 _GROUPED_SPLIT_MAX = 8
 
 
@@ -877,8 +874,9 @@ def movement_supported(
     if max(fanin) > _MAX_SHUFFLE_FANIN:
         return False
     # A complete destination is an exact repartition, including contraction
-    # onto fewer cores and expansion onto more cores. The shuffle's per-tensor maps describe the two domains;
-    # STCDP intersects their pieces rather than assuming one source per reader.
+    # onto fewer cores and expansion onto more cores. The shuffle's per-tensor
+    # maps describe the two domains; STCDP intersects their pieces rather than
+    # assuming one source per reader.
     # A full replica is the union of every complete, disjoint source slice.
     # STCDP already multicasts each source piece to every destination; the
     # same-core piece uses its local LX path. The fanin bound above still
@@ -1070,13 +1068,54 @@ def _unsupported_relayout_transition_reason(
     return None
 
 
+def _pointwise_scatter_materializer(graph, producer, consumer, source_name) -> bool:
+    """Certify a fresh compact materializer for the existing full-buffer relay."""
+    if (
+        not isinstance(producer, ComputedBuffer)
+        or not isinstance(producer.data, Pointwise)
+        or not isinstance(consumer.data, Scatter)
+        or consumer.data.scatter_mode is not None
+        or producer.get_name() != source_name
+        or source_name in graph.get_output_names()
+        or producer.get_device() != consumer.get_device()
+        or producer.get_dtype() != consumer.get_dtype()
+    ):
+        return False
+    parents = [
+        graph.try_get_buffer(dep.name)
+        for dep in op_read_writes(producer).reads
+        if isinstance(dep, MemoryDep)
+        and isinstance(graph.try_get_buffer(dep.name), ComputedBuffer)
+    ]
+    if (
+        len(parents) != 1
+        or local_lx_subrange_geometry(graph, parents[0], producer) is None
+    ):
+        return False
+    reads = [dep for dep in op_read_writes(consumer).reads if dep.name == source_name]
+    if len(reads) != 1 or not isinstance(reads[0], MemoryDep) or reads[0].is_indirect():
+        return False
+    layout = producer.layout.device_layout
+    coordinates = try_device_coordinates(layout, reads[0], None)
+    if coordinates is None:
+        return False
+    try:
+        shape = tuple(map(int, layout.device_size))
+        return _dense_read_rectangle(shape, coordinates, reads[0].ranges) == (
+            (0,) * len(shape),
+            shape,
+        )
+    except (*_EVALUATION_ERRORS, NotImplementedError):
+        return False
+
+
 def _persistent_scatter_consumer(
     graph: GraphLowering,
     producer: ComputedBuffer,
     consumer: ComputedBuffer,
     source_name: str,
 ) -> bool:
-    """Permit only a fresh matmul value feeding an external cache scatter.
+    """Permit a fresh matmul or certified materializer at an external scatter.
 
     A direct read is insufficient: the value must have independent storage,
     no aliasing users or later writes, and precede this mutation. Require a
@@ -1086,18 +1125,47 @@ def _persistent_scatter_consumer(
     external target is never a candidate LX allocation.
     """
     if (
-        not _is_matmul_op(producer)
+        not (
+            _is_matmul_op(producer)
+            or _pointwise_scatter_materializer(graph, producer, consumer, source_name)
+        )
         or not isinstance(consumer.data, Pointwise)
         or getattr(producer, "loop_info", None) is not None
         or getattr(consumer, "loop_info", None) is not None
     ):
         return False
+    return _persistent_scatter_storage_safe(graph, producer, consumer, source_name)
+
+
+def _persistent_scatter_storage_safe(graph, producer, consumer, source_name):
+    """Keep cache target, source storage, order and dependencies unchanged."""
     try:
         if producer.get_mutation_names() or producer.get_inputs_that_alias_output():
             return False
     except NotImplementedError:
         return False
-    target = consumer.layout.target
+    scheduled_target = False
+    if isinstance(consumer.layout, MutationLayoutSHOULDREMOVE):
+        target = consumer.layout.target
+    else:
+        # The scheduler replaces mutation layouts with fixed layouts. Use the
+        # same target map as SpyreKernel.store: a buffer name alone does not
+        # prove that a fresh scatter output is the external cache.
+        scheduler = getattr(graph, "scheduler", None)
+        target_name = getattr(scheduler, "mutation_real_name", {}).get(
+            consumer.get_name()
+        )
+        if (
+            not isinstance(consumer.layout, FixedTiledLayout)
+            or not isinstance(consumer.data, Scatter)
+            or target_name is None
+            or target_name == consumer.get_name()
+        ):
+            return False
+        target = graph.try_get_buffer(target_name)
+        scheduled_target = True
+    # After scheduling, the target can keep TensorBox or StorageBox wrappers.
+    # Unwrap them as before scheduling. Do not unwrap a ReinterpretView.
     while isinstance(target, MutableBox):
         target = target.data
     if not isinstance(target, InputBuffer):
@@ -1129,7 +1197,10 @@ def _persistent_scatter_consumer(
         # layout binds that name to the external target.
         or writes[0].name not in (consumer.get_name(), target_name)
         or not writes[0].is_indirect()
-        or set(consumer.get_mutation_names()) != {target_name}
+        or (
+            set(consumer.get_mutation_names()) != {target_name}
+            and not (scheduled_target and not consumer.get_mutation_names())
+        )
         or any(dep.name == target_name for dep in deps.reads)
     ):
         return False
@@ -1213,6 +1284,15 @@ def solver_relayout_edge_context(
     if len(source_reads) != 1:
         return None
     read_dep = source_reads[0]
+    if (
+        is_partial_lx_read(producer, read_dep)
+        and prefix_lx_contraction_axis(producer, consumer) is None
+    ):
+        # Move the complete parent, then certify a same-core compact read.
+        # The candidate checks this certificate under its destination view;
+        # no partial domain is ever presented to the shuffle emitter.
+        if local_lx_subrange_geometry(graph, producer, consumer) is None:
+            return None
     producer_coords = try_device_coordinates(
         producer.layout.device_layout, write_dep, None
     )
@@ -1352,6 +1432,487 @@ def prefix_lx_gather_source(graph: GraphLowering, name: str, uses: list[int]) ->
     )
 
 
+def is_partial_lx_read(producer: Operation, dep: MemoryDep) -> bool:
+    """Unknown read coverage is partial, as in the allocator's existing guard."""
+    try:
+        return not bool(dep.get_numel() == math.prod(producer.layout.size))
+    except (AttributeError, TypeError, ValueError, NotImplementedError):
+        return True
+
+
+def _dense_read_rectangle(device_size, coordinates, iteration_space):
+    """Prove an injective physical rectangle using the existing loop parser.
+
+    Each coordinate may depend on one loop. Coupled coordinates, padding,
+    broadcasts and symbolic bounds are deliberately outside this local path.
+    """
+    shape = tuple(device_size)
+    if len(shape) != len(coordinates) or any(
+        sympy.sympify(size).is_Integer is not True or size <= 0 for size in shape
+    ):
+        raise ValueError("local read needs a static physical shape")
+    origin, extent, axes = [0] * len(shape), [1] * len(shape), {}
+    for axis, coordinate in enumerate(coordinates):
+        coordinate = sympy.sympify(coordinate)
+        symbols = coordinate.free_symbols
+        if not symbols:
+            if coordinate.is_Integer is not True or not 0 <= coordinate < shape[axis]:
+                raise ValueError("local read constant is outside its parent")
+            origin[axis] = int(coordinate)
+        elif len(symbols) == 1 and symbols <= iteration_space.keys():
+            axes.setdefault(next(iter(symbols)), []).append(axis)
+        else:
+            raise ValueError("local read needs independent physical coordinates")
+    for loop, size in iteration_space.items():
+        size = sympy.sympify(size)
+        if size.is_Integer is not True or not 0 < size <= _MAX_EXACT_DIRECT_AXIS_POINTS:
+            raise ValueError("local read loop exceeds the static proof domain")
+        if loop not in axes:
+            if size != 1:
+                raise ValueError("local read broadcasts an iteration axis")
+            continue
+        active = axes[loop]
+        (bounds,) = _loop_regions(
+            int(size),
+            tuple(coordinates[a].xreplace({loop: _LOOP_POINT}) for a in active),
+            tuple(int(shape[a]) for a in active),
+            1,
+            rectangles=True,
+        )
+        for axis, (low, high) in zip(active, bounds):
+            origin[axis], extent[axis] = low, high - low + 1
+    return tuple(origin), tuple(extent)
+
+
+def _local_lx_parent_read(graph, producer, consumer):
+    """Select one parent read; other reads must be immutable scalar literals.
+
+    Keep the scalar dependencies and arguments intact. A scalar-shaped tensor
+    input or computed activation is not a literal, even if its index is zero.
+    """
+    parent_reads = []
+    for dep in op_read_writes(consumer).reads:
+        if dep.name == producer.get_name():
+            parent_reads.append(dep)
+            continue
+        if (
+            not isinstance(dep, MemoryDep)
+            or dep.is_indirect()
+            or dep.index != 0
+            or dep.ranges
+        ):
+            return None
+        constant = graph.try_get_buffer(dep.name)
+        if (
+            not isinstance(constant, SpyreConstantFallback)
+            or not isinstance(constant.layout, FixedTiledLayout)
+            or constant.get_size() != []
+            or constant.layout.offset != 0
+            or constant.get_device() != consumer.get_device()
+            or constant.get_dtype() != consumer.get_dtype()
+            or constant.inputs
+            or len(constant.constant_args) != 1
+            or type(constant.constant_args[0]) not in (bool, int, float)
+            or op_read_writes(constant).reads
+            or getattr(constant, "loop_info", None) is not None
+            or not storage_has_single_writer(graph, constant)
+        ):
+            return None
+    return parent_reads[0] if len(parent_reads) == 1 else None
+
+
+def _local_lx_pointwise_read(graph, producer, consumer):
+    """Allow one local subrange alongside one complete pointwise activation.
+
+    The second operand keeps its own dependency, allocation and residency
+    constraints. It must be a fresh, dense, complete input with the output's
+    physical shape; broadcasts, other subranges and aliases remain excluded.
+    """
+    read = _local_lx_parent_read(graph, producer, consumer)
+    if read is not None:
+        return read
+    reads = list(op_read_writes(consumer).reads)
+    parent = [dep for dep in reads if dep.name == producer.get_name()]
+    other = [dep for dep in reads if dep.name != producer.get_name()]
+    if len(parent) != 1 or len(other) != 1:
+        return None
+    dep = other[0]
+    if not isinstance(dep, MemoryDep) or dep.is_indirect():
+        return None
+    sibling = graph.try_get_buffer(dep.name)
+    if (
+        not isinstance(sibling, ComputedBuffer)
+        or not isinstance(sibling.data, Pointwise)
+        or not isinstance(sibling.layout, FixedTiledLayout)
+        or sibling.layout.offset != 0
+        or sibling.get_device() != consumer.get_device()
+        or sibling.get_dtype() != consumer.get_dtype()
+        or getattr(sibling, "loop_info", None) is not None
+        or getattr(sibling, "_input_layout_overrides", None)
+        or not storage_has_single_writer(graph, sibling)
+        or is_partial_lx_read(sibling, dep)
+    ):
+        return None
+    layout = sibling.layout.device_layout
+    child = consumer.layout.device_layout
+    if (
+        layout.element_arrangement != ElementArrangement.STANDARD
+        or layout.device_dtype != child.device_dtype
+        or tuple(layout.device_size) != tuple(child.device_size)
+    ):
+        return None
+    try:
+        shape = tuple(map(int, layout.device_size))
+        write = _single_write(sibling, dep.name)
+        if write is None:
+            return None
+        for access in (dep, write):
+            coordinates = try_device_coordinates(layout, access, None)
+            if coordinates is None or _dense_read_rectangle(
+                shape, coordinates, access.ranges
+            ) != ((0,) * len(shape), shape):
+                return None
+        if dep.get_numel() != math.prod(shape):
+            return None
+    except (*_EVALUATION_ERRORS, NotImplementedError):
+        return None
+    return parent[0]
+
+
+def _local_lx_scatter_geometry(graph, producer, consumer):
+    """A direct same-core rectangle read from a complete immutable snapshot.
+
+    The output is the existing external cache, not fresh compact storage.
+    Only the input frame may change; the cache write and index dependencies
+    stay intact. Candidate and final-emission checks still prove equal owners.
+    """
+    if (
+        not isinstance(producer, ComputedBuffer)
+        or not isinstance(producer.data, Pointwise)
+        or not isinstance(producer.layout, FixedTiledLayout)
+        or not isinstance(consumer, ComputedBuffer)
+        or not isinstance(consumer.data, Scatter)
+        or consumer.data.scatter_mode is not None
+        or not isinstance(
+            consumer.layout, (MutationLayoutSHOULDREMOVE, FixedTiledLayout)
+        )
+        or producer.get_name() in graph.get_output_names()
+        or producer.get_device() != consumer.get_device()
+        or producer.get_dtype() != consumer.get_dtype()
+        or producer.layout.offset != 0
+        or any(
+            getattr(op, "loop_info", None) is not None
+            or getattr(op, "_input_layout_overrides", None)
+            for op in (producer, consumer)
+        )
+        or not storage_has_single_writer(graph, producer)
+        or not _persistent_scatter_storage_safe(
+            graph, producer, consumer, producer.get_name()
+        )
+    ):
+        return None
+    rw = op_read_writes(consumer)
+    reads = [dep for dep in rw.reads if dep.name == producer.get_name()]
+    write = _single_write(producer, producer.get_name())
+    index_names, _, _ = indirect_info_from_op(consumer)
+    if (
+        write is None
+        or len(reads) != 1
+        or not isinstance(reads[0], MemoryDep)
+        or reads[0].is_indirect()
+        or not is_partial_lx_read(producer, reads[0])
+        or not index_names
+        or any(
+            dep.name != producer.get_name() and dep.name not in index_names
+            for dep in rw.reads
+        )
+    ):
+        return None
+    source = producer.layout.device_layout
+    if (
+        source.element_arrangement != ElementArrangement.STANDARD
+        or source.elems_per_stick() * producer.get_dtype().itemsize != 128
+    ):
+        return None
+    try:
+        shape = tuple(map(int, source.device_size))
+        written = try_device_coordinates(source, write, None)
+        coordinates = try_device_coordinates(source, reads[0], None)
+        if (
+            written is None
+            or coordinates is None
+            or _dense_read_rectangle(shape, written, write.ranges)
+            != ((0,) * len(shape), shape)
+        ):
+            return None
+        rectangle = _dense_read_rectangle(shape, coordinates, reads[0].ranges)
+        origin, extent = rectangle
+        if (
+            origin[-1] != 0
+            or extent[-1] != source.elems_per_stick()
+            or math.prod(extent) != reads[0].get_numel()
+        ):
+            return None
+        return rectangle
+    except (*_EVALUATION_ERRORS, NotImplementedError):
+        return None
+
+
+def local_lx_subrange_geometry(graph, producer, consumer):
+    """A fresh compact pointwise output reading one dense parent subrange.
+
+    This only removes the division-independent partial-read barrier. Both
+    candidate matching and committed emission must still prove same-core
+    addressing. Existing outputs, allocation costs and dependencies are kept.
+    """
+    if not config.lx_planner_relayout or config.ktir_emitter:
+        return None
+    if isinstance(consumer, ComputedBuffer) and isinstance(consumer.data, Scatter):
+        return _local_lx_scatter_geometry(graph, producer, consumer)
+    if (
+        not isinstance(producer, ComputedBuffer)
+        or not isinstance(consumer, ComputedBuffer)
+        or not isinstance(producer.layout, FixedTiledLayout)
+        or not isinstance(consumer.layout, FixedTiledLayout)
+        or not isinstance(consumer.data, Pointwise)
+        or producer.get_name() in graph.get_output_names()
+        or producer.get_device() != consumer.get_device()
+        or producer.get_dtype() != consumer.get_dtype()
+        or any(
+            getattr(op, "loop_info", None) is not None
+            or getattr(op, "_input_layout_overrides", None)
+            or op.layout.offset != 0
+            for op in (producer, consumer)
+        )
+        or not storage_has_single_writer(graph, producer)
+        or not storage_has_single_writer(graph, consumer)
+        or not _is_activation_source(
+            graph, {op.get_name(): op for op in graph.operations}, producer
+        )
+    ):
+        return None
+    read = _local_lx_pointwise_read(graph, producer, consumer)
+    write = _single_write(producer, producer.get_name())
+    child_write = _single_write(consumer, consumer.get_name())
+    if (
+        write is None
+        or child_write is None
+        or not isinstance(read, MemoryDep)
+        or read.is_indirect()
+        or not is_partial_lx_read(producer, read)
+    ):
+        return None
+    source, child = producer.layout.device_layout, consumer.layout.device_layout
+    if (
+        source.element_arrangement != ElementArrangement.STANDARD
+        or child.element_arrangement != ElementArrangement.STANDARD
+        or source.device_dtype != child.device_dtype
+        or source.elems_per_stick() * producer.get_dtype().itemsize != 128
+    ):
+        return None
+    try:
+        coordinates = try_device_coordinates(source, read, None)
+        written = try_device_coordinates(source, write, None)
+        if coordinates is None or written is None:
+            return None
+        shape = tuple(map(int, source.device_size))
+        if _dense_read_rectangle(shape, written, write.ranges) != (
+            (0,) * len(shape),
+            shape,
+        ):
+            return None
+        rectangle = _dense_read_rectangle(shape, coordinates, read.ranges)
+        origin, extent = rectangle
+        child_coordinates = try_device_coordinates(child, child_write, None)
+        child_shape = tuple(map(int, child.device_size))
+        if child_coordinates is None or _dense_read_rectangle(
+            child_shape, child_coordinates, child_write.ranges
+        ) != ((0,) * len(child_shape), child_shape):
+            return None
+        if (
+            origin[-1] != 0
+            or extent[-1] != source.elems_per_stick()
+            or math.prod(extent) != read.get_numel()
+            or math.prod(extent) != math.prod(child.device_size)
+        ):
+            return None
+        return rectangle
+    except (*_EVALUATION_ERRORS, NotImplementedError):
+        return None
+
+
+def local_lx_subrange_certificate(
+    graph, producer, consumer, source_view, read_view
+) -> DenseSubrangeTransfer | None:
+    """Certify the live parent and child domains without creating a copy plan."""
+    rectangle = local_lx_subrange_geometry(graph, producer, consumer)
+    if (
+        rectangle is None
+        or source_view is None
+        or read_view is None
+        or not source_view.same_partition(read_view)
+    ):
+        return None
+    try:
+        shape = tuple(map(int, producer.layout.device_layout.device_size))
+        maps = [
+            dict(
+                enumerate(
+                    owner_slots(
+                        dict(view.core_to_slot),
+                        dict(view.work_slice_dims),
+                        view.num_cores,
+                    )
+                )
+            )
+            for view in (source_view, read_view)
+        ]
+        certificate = certify_dense_subrange_transfer(
+            shape,
+            rectangle[0],
+            rectangle[1],
+            dict(source_view.work_slice_dims),
+            dict(read_view.work_slice_dims),
+            maps[0],
+            maps[1],
+            element_bytes=producer.get_dtype().itemsize,
+        )
+        local_subrange_byte_offset(certificate)
+        return certificate
+    except (*_EVALUATION_ERRORS, NotImplementedError):
+        return None
+
+
+def local_lx_subrange_source(graph, name: str, uses: list[int]) -> bool:
+    """Every partial reader must already have a fresh compact materializer."""
+    producer = graph.get_buffer(name)
+    found = False
+    for index in uses:
+        consumer = graph.operations[index]
+        for dep in op_read_writes(consumer).reads:
+            if dep.name != name:
+                continue
+            if not isinstance(dep, MemoryDep):
+                return False
+            if is_partial_lx_read(producer, dep):
+                found = True
+                if local_lx_subrange_geometry(graph, producer, consumer) is None:
+                    return False
+    return found
+
+
+def _local_lx_emission_view(op, dep, name):
+    """Use the pointwise division transported to the scheduler at emission.
+
+    Scheduler finalization removes iteration_space_ownership. Decode its
+    existing coefficient transport exactly as create_op_spec does; retain all
+    physical-view comparisons and final TensorArg ownership checks below.
+    """
+    ownership = getattr(op, "iteration_space_ownership", None)
+    if ownership is None:
+        if not isinstance(op.data, Pointwise) or not hasattr(op, "op_it_space_splits"):
+            raise ValueError(f"{name}: local LX emission lacks a committed division")
+        transported = iteration_space_with_splits(
+            op, op_read_writes(op), iteration_space_from_op(op)
+        )
+        ownership = make_iteration_space_ownership(
+            op, {symbol: split for symbol, (_, split) in transported.items()}
+        )
+    return _per_core_view_on_buf(op, dep, name, ownership_override=ownership)
+
+
+def normalize_local_lx_subrange(
+    graph, name, consumer, argument: TensorArg, iteration_space
+) -> TensorArg:
+    """Rebase only an emitted input; keep the full parent IR and allocation.
+
+    Recompute the certificate from the committed writer and reader, then
+    compare it with the final access before the aligner changes its frame.
+    No generic shuffle masks, name-only rewrites or shared child storage.
+    """
+    if (
+        not config.lx_planner_relayout
+        or config.ktir_emitter
+        or not argument.is_input
+        or "lx" not in argument.allocation
+    ):
+        return argument
+    producer = graph.get_buffer(name)
+    reads = [dep for dep in op_read_writes(consumer).reads if dep.name == name]
+    if not any(is_partial_lx_read(producer, dep) for dep in reads):
+        return argument
+    # Existing full-buffer prefix gathers have their own matmul emission.
+    if not isinstance(consumer, ComputedBuffer) or not isinstance(
+        consumer.data, Pointwise
+    ):
+        return argument
+    rectangle = local_lx_subrange_geometry(graph, producer, consumer)
+    if rectangle is None or len(reads) != 1:
+        raise ValueError(f"{name}: partial LX input lacks a local certificate")
+    layout = producer.layout
+    write = _single_write(producer, name)
+    source_view, partial, source_ok = _local_lx_emission_view(producer, write, name)
+    read_view, _, read_ok = _local_lx_emission_view(consumer, reads[0], name)
+    if (
+        partial
+        or not source_ok
+        or not read_ok
+        or source_view is None
+        or read_view is None
+        or layout.lx_view is None
+        or not source_view.same_partition(layout.lx_view)
+    ):
+        raise ValueError(f"{name}: local LX ownership changed after placement")
+    certificate = local_lx_subrange_certificate(
+        graph, producer, consumer, source_view, read_view
+    )
+    if (
+        certificate is None
+        or tuple(argument.device_size) != certificate.parent_shape
+        or argument.device_dtype != layout.device_layout.device_dtype
+        or argument.element_arrangement != ElementArrangement.STANDARD
+        or argument.allocation != layout.allocation
+        or set(argument.allocation) != {"lx"}
+        or argument.device_tile_advance_expr is not None
+        or _dense_read_rectangle(
+            argument.device_size, argument.device_coordinates, iteration_space
+        )
+        != rectangle
+    ):
+        raise ValueError(f"{name}: emitted LX access differs from its certificate")
+    base = argument.allocation["lx"]
+    if type(base) is not int or base < 0 or base % 128:
+        raise ValueError(f"{name}: local LX base is not a concrete stick address")
+    child_allocation = getattr(consumer.layout, "allocation", {})
+    if "lx" in child_allocation:
+        child_base = child_allocation["lx"]
+        if (
+            base < child_base + certificate.destination_reservation_bytes
+            and child_base < base + certificate.source_reservation_bytes
+        ):
+            raise ValueError(f"{name}: compact child overlaps its live parent")
+    coordinates = [
+        coordinate - start
+        for coordinate, start in zip(argument.device_coordinates, certificate.origin)
+    ]
+    division = work_division_from_view(
+        layout.lx_view, certificate.extent, coordinates, iteration_space
+    )
+    if (
+        argument.work_division is None
+        or division is None
+        or not argument.work_division.same_ownership(division)
+    ):
+        raise ValueError(f"{name}: rebasing changed the committed LX ownership")
+    return dataclasses.replace(
+        argument,
+        device_size=list(certificate.extent),
+        device_coordinates=coordinates,
+        allocation={"lx": base + local_subrange_byte_offset(certificate)},
+        work_division=division,
+    )
+
+
 def solver_relayout_pair_cost(
     source_view: PerCoreView,
     destination_view: PerCoreView,
@@ -1365,49 +1926,18 @@ def solver_relayout_pair_cost(
 ) -> float | None:
     """Price one candidate relayout (source view -> destination view), in ns.
 
-    ``None`` when the pair cannot host a relayout, or should not be offered:
+    Return ``None`` for matching ownership, unsupported movement, or a split
+    outside the measured range. Permutations use the cost model's split range;
+    grouped movements use [``relayout_split_min``, ``_GROUPED_SPLIT_MAX``].
+    The caller also applies the consumer's core-domain and gather rules.
 
-    - views with the same physical ownership need no relayout (that pair
-      belongs to ``cd_parent_matches``), compared with ``same_partition`` so a
-      differently spelled slot expression cannot masquerade as movement;
-    - ``movement_supported``, the committed path's own gate (#3440), admits
-      what the emitter can move: uniform partition transfers, grouped gathers and
-      grouped broadcasts, so the solver never prices a movement the emitter
-      cannot execute; the enumeration adds the collector's consumer rules
-      (:func:`core_domain_rejection`, :func:`grouped_gather_rejection`) on top. A
-      grouped movement is priced by the same law as a permutation of the same
-      tensor on the SOURCE's cores, keyed on the finer side's geometry as
-      always: ``cores=num_cores`` makes the law's per-core bytes the source
-      slice, which is what every destination core receives in a broadcast. The
-      grouped-relayout sweep (2026-09-09, 43 rows) measured the grouped
-      shuffle's marginal cost at or below that law (<= 0.3 us gathers, <= 1.6
-      us broadcasts, flat in fan-out); measured as its own program (2026-10-16),
-      a gather into a matmul's replicated operand costs 1.8-16x the law, so for
-      gathers this price is low. The decision is dominated by the consumer's
-      replicated HBM re-read on the demote side, priced by the cost model since
-      #4454;
-    - a governing split outside the law's measured range is DECLINED, not
-      clamped: the reporting path clamps because the shuffle it prices already
-      exists, but the solver must not extrapolate beyond its split range. For a
-      complete source and destination partition that range is
-      [``relayout_split_min``, ``relayout_split_max``] = [2, 32]; a grouped
-      movement with replicated destinations keeps
-      [2, ``_GROUPED_SPLIT_MAX``] = [2, 8]. Unequal complete partitions use
-      the same estimate on the smaller domain; this is not a separately fitted law.
+    Unequal complete partitions use the same estimate on the smaller domain;
+    this is not a separately fitted law.
 
-    For example, a row-split normalization on 32 cores holds 16 whole rows of
-    each stick column per core (governing split 32). Moving that 4 MB output to
-    an 8 x 4 tile view of 32 cores is a permutation, priced at the law's 8.85
-    us (7.3-8.3 us measured); before the range was measured it was declined, and
-    the output went to HBM and back.
-
-    Both the feature vector and ``relayout_ns`` are shared with reporting.
-
-    Each view must be built FOR its own core count (every core's owner slot
-    within its split): the source for ``num_cores``, the destination for
-    ``destination_num_cores`` (the source's count when omitted). The caller's
-    cores_used gates guarantee that, and ``_core_slices`` asserts it rather
-    than tolerating an out-of-range slot.
+    Use the reporting path's feature vector and ``relayout_ns`` with the finer
+    view's geometry. Build each view for its own core
+    count: ``num_cores`` for the source and ``destination_num_cores`` for the
+    destination (defaults to the source's count).
     """
     features = relayout_cost_features(
         source_view,
@@ -1578,6 +2108,29 @@ def collect_lx_relayout_plans(
                     "cannot represent: consumer coordinates are unavailable"
                 )
                 break
+            if (
+                is_partial_lx_read(producer, dep)
+                and prefix_lx_contraction_axis(producer, consumer) is None
+            ):
+                if (
+                    reduction is None
+                    and local_lx_subrange_certificate(
+                        graph, producer, consumer, source_view, view
+                    )
+                    is not None
+                ):
+                    continue
+                if (
+                    reduction is not None
+                    or local_lx_subrange_certificate(
+                        graph, producer, consumer, view, view
+                    )
+                    is None
+                ):
+                    rejection_reason = (
+                        "cannot emit: subrange is not local after full-parent relayout"
+                    )
+                    break
             if reduction is None and view.same_partition(source_view):
                 continue
             is_matmul = _is_matmul_op(consumer)
@@ -1641,6 +2194,11 @@ def collect_lx_relayout_plans(
                 # Copy the full physical domain before the logical-K read.
                 # Projecting 832-wide owners onto 800-wide logical quarters
                 # would invent different ownership; the reader owns all K.
+                consumer_coordinates = producer_coordinates
+                consumer_space = iteration_space_from_op(producer)
+            elif is_partial_lx_read(producer, dep):
+                # The local certificate above covers the compact read. The
+                # transfer itself always traverses the complete parent frame.
                 consumer_coordinates = producer_coordinates
                 consumer_space = iteration_space_from_op(producer)
             transfers.append(
@@ -1921,6 +2479,29 @@ def materialize_lx_relayouts(graph: GraphLowering, plans: list[LXRelayoutPlan]) 
     # must not authorize overwriting a live source during a cross-core gather.
     for plan in plans:
         validate_relayout_spans(plan)
+        source = graph.get_buffer(plan.source_name)
+        for name in plan.consumer_names:
+            consumer = graph.get_buffer(name)
+            for dep in op_read_writes(consumer).reads:
+                if (
+                    dep.name != plan.source_name
+                    or not is_partial_lx_read(source, dep)
+                    or prefix_lx_contraction_axis(source, consumer) is not None
+                ):
+                    continue
+                read_view, _, representable = _per_core_view_on_buf(
+                    consumer, dep, plan.source_name
+                )
+                if (
+                    not representable
+                    or local_lx_subrange_certificate(
+                        graph, source, consumer, plan.destination_view, read_view
+                    )
+                    is None
+                ):
+                    raise RuntimeError(
+                        "full-parent relayout lost its certified local reader"
+                    )
     editor = GraphEditor(graph)
     setattr(graph, _REGISTRY, copies)
     for plan in plans:
