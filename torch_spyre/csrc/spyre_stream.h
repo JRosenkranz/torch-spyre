@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "job_plan.h"
@@ -29,6 +30,20 @@
 #include "spyre_kernel.h"
 
 namespace spyre {
+
+// Caller-only override for a copy entry point that explicitly declares ready
+// CPU input. The selected policy is copied into params before enqueueing;
+// runtime workers never inherit or retain this scope.
+class H2DSourcePolicyScope {
+ public:
+  explicit H2DSourcePolicyScope(flex::H2DSourcePolicy policy);
+  ~H2DSourcePolicyScope();
+  H2DSourcePolicyScope(const H2DSourcePolicyScope&) = delete;
+  H2DSourcePolicyScope& operator=(const H2DSourcePolicyScope&) = delete;
+
+ private:
+  flex::H2DSourcePolicy previous_;
+};
 
 class SpyreStream {
  private:
@@ -47,9 +62,10 @@ class SpyreStream {
   bool query() const;        // Check if work completed
   void synchronize() const;  // Block until work done
 
-  // With stage_pageable_h2d, a pageable H2D source is safe to modify as soon
-  // as this returns, as for a CUDA non-blocking copy. A pinned source is still
-  // read by the DMA after return.
+  // Generic copies borrow their CPU source until its ordered read completes.
+  // stage_pageable_h2d declares a ready CPU-value input for pageable H2D:
+  // bytes must be valid/stable at entry and are captured before return.
+  // Pinned input stays borrowed unless explicitly overridden by a ready scope.
   void copyAsync(const at::Tensor& src, const at::Tensor& dst,
                  bool stage_pageable_h2d = false) const;
   void copyProgramAsync(void* prog_cpu_ptr,
@@ -57,6 +73,10 @@ class SpyreStream {
 
   void launch(const JobPlan& plan, const std::vector<at::Tensor>& args,
               std::vector<SymbolicArg> symbolic_args = {}) const;
+  void launch(const JobPlan& plan, LaunchContext ctx) const;
+  static LaunchContext captureLaunchInputs(
+      const JobPlan& plan, const std::vector<at::Tensor>& args,
+      std::vector<SymbolicArg> symbolic_args = {});
 
   // Typed flex operation launches. These are the single chokepoint through
   // which torch-spyre submits work to the underlying flex stream; the raw
@@ -72,6 +92,8 @@ class SpyreStream {
   void launchCopyRaw(flex::CopyRawParams* params) const;
   // Host-side compute for deeptools host compute calls.
   flex::HostComputeBuffer* launchHostCompute(flex::HostComputeParams*) const;
+  flex::HostAdmissionHandle reserveHostAdmission(size_t max_tasks,
+                                                 size_t max_bytes) const;
 
   // Conversions
   c10::Stream unwrap() const;
@@ -85,7 +107,10 @@ class SpyreStream {
   void copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
                      const flex::CompositeAddress* device_address,
                      const DataConversionInfo* dci, bool host2device,
-                     std::shared_ptr<void> host_lifetime = nullptr) const;
+                     std::shared_ptr<void> host_lifetime = nullptr,
+                     std::shared_ptr<void> resource_owner = nullptr,
+                     flex::H2DSourcePolicy source_policy =
+                         flex::H2DSourcePolicy::Borrowed) const;
 };
 
 /**
@@ -161,5 +186,33 @@ SpyreStream getCurrentStream(
 SpyreStream setCurrentStream(SpyreStream stream);
 
 void synchronizeDevice(c10::optional<c10::Device> device);
+
+// Private native regression seams; observers exist only on invoking callers.
+struct DmaRejectionTestResult {
+  std::string error;
+  bool resources_released;
+  bool ticket_released;
+  bool ticket_reacquired;
+};
+DmaRejectionTestResult testRejectedDmaLifetimes(
+    const JobPlan& backing_plan, const std::string& kind,
+    const std::vector<at::Tensor>& args);
+
+struct CrossProgramAdmissionTestResult {
+  bool producer_serialized;
+  std::string first_error;
+  std::string second_error;
+  std::vector<std::string> readbacks;
+  size_t arena_busy_slots_before;
+  size_t arena_busy_slots;
+  size_t arena_waiting_groups;
+  size_t scheduler_pending_tasks;
+  size_t backend_capacity;
+  size_t arena_capacity;
+  size_t compound_computes;
+  size_t separate_h2d;
+};
+CrossProgramAdmissionTestResult testCrossProgramAdmission(
+    const JobPlan& first, const JobPlan& second);
 
 }  // namespace spyre

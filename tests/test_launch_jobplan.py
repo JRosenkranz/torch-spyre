@@ -17,6 +17,7 @@
 import json
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Tuple
 
 import pytest
@@ -113,48 +114,6 @@ class TestLaunchJobPlan(TestCase):
         elif os.environ.get("FLEX_DEVICE") == "PF":
             self.assertIn("launch::H2D", names)
 
-    def test_invalid_hcm_metadata_surfaces_on_synchronize(self):
-        """Host callback failures should surface as RuntimeError on stream synchronize."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            job_exec_plan = [
-                {
-                    "command": "ComputeOnHost",
-                    "properties": {
-                        "ohandle": "output_buffer",
-                        "size": "1024",
-                        "ishape": ["0"],
-                        "ihandle": "",
-                        "hcm": {
-                            "vdci": {},
-                            "senConstants": [],
-                        },
-                    },
-                },
-                {
-                    "command": "DataTransfer",
-                    "properties": {
-                        "dirn": "false",
-                        "host_handle": "output_buffer",
-                        "dev_ptr": "120259084288",
-                        "size": "1024",
-                    },
-                },
-                {
-                    "command": "ComputeOnDevice",
-                    "properties": {"job_bin_ptr": "120259084288"},
-                },
-            ]
-            test_pk = tpk()
-            spyrecode_dir = test_pk.create_mock_spyrecode(
-                tmpdir, job_exec_plan=job_exec_plan
-            )
-            job_plan = torch_spyre._C.prepare_kernel(spyrecode_dir)
-            stream = torch.Stream("spyre")
-
-            with stream:
-                with pytest.raises(RuntimeError, match="Expect one DCI"):
-                    torch_spyre._C.launch_jobplan(job_plan, [])
-
     @staticmethod
     def _payload_hcm(payload: bytes) -> dict:
         """Minimal valid HCM whose host compute output is exactly `payload`.
@@ -233,8 +192,250 @@ class TestLaunchJobPlan(TestCase):
         """An HCM with no DCI is rejected by the host compute path."""
         with self.assertRaisesRegex(RuntimeError, "Expect one DCI"):
             torch_spyre._C._host_compute_bytes(
-                json.dumps({"vdci": {}, "senConstants": []}), 128
+                json.dumps({"vdci": {}, "senConstants": []}), 128, isolated=True
             )
+
+    @staticmethod
+    def _selecting_hcm(payload):
+        hcm = TestLaunchJobPlan._payload_hcm(payload)
+        hcm["vdci"]["data_conversion_info_group_"][0]["key"] = [73]
+        hcm["vdci"]["inputSym_"] = [-1]
+        hcm["vdci"]["dciIdxSym_"] = [-1]
+        return json.dumps(hcm)
+
+    def test_host_reader_retains_prepared_handle_and_logical_size(self):
+        for correction_size in (128, 256):
+            with self.subTest(correction_size=correction_size):
+                payload = bytes(range(16))
+                handle = torch_spyre._C._prepare_host_compute(
+                    json.dumps(self._payload_hcm(payload))
+                )
+                result = torch_spyre._C._enqueue_host_compute(handle, correction_size)
+                del handle
+                assert result.size() == correction_size
+                assert result.bytes() == payload + bytes(correction_size - len(payload))
+                assert result.is_ready()
+                assert result.is_settled()
+
+    def test_host_reader_copies_scalar_inputs_before_return(self):
+        for use_input_buffer in (False, True):
+            with self.subTest(use_input_buffer=use_input_buffer):
+                payload = b"\x37" * 16
+                handle = torch_spyre._C._prepare_host_compute(
+                    self._selecting_hcm(payload)
+                )
+                values = [73]
+                kwargs = (
+                    {"input_values": values} if use_input_buffer else {"args": values}
+                )
+                result = torch_spyre._C._enqueue_host_compute(handle, 128, **kwargs)
+                values[0] = 19
+                del values, kwargs, handle
+                assert result.bytes() == payload + bytes(112)
+
+    def test_host_reader_propagates_producer_error(self):
+        with pytest.raises((RuntimeError, IndexError), match="map::at|out.of.range"):
+            torch_spyre._C._host_compute_bytes(
+                self._selecting_hcm(b"\x53" * 16), 128, args=[19], isolated=True
+            )
+
+    def test_host_reader_rejects_size_before_production(self):
+        handle = torch_spyre._C._prepare_host_compute(
+            json.dumps(self._payload_hcm(b"\x11" * 16))
+        )
+        before = torch_spyre._C.async_host_stats()
+        with pytest.raises(
+            ValueError, match="reservation needs at least one non-zero size"
+        ):
+            torch_spyre._C._enqueue_host_compute(handle, 0)
+        after = torch_spyre._C.async_host_stats()
+        for field in ("corrections_inline", "corrections_queued"):
+            assert after[field] == before[field]
+
+    def test_shared_prepared_host_handle_on_concurrent_launches(self):
+        payload = bytes(range(16))
+        handle = torch_spyre._C._prepare_host_compute(self._selecting_hcm(payload))
+
+        def run(_):
+            result = torch_spyre._C._enqueue_host_compute(handle, 128, args=[73])
+            return result.bytes()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(run, range(12)))
+        assert results == [payload + bytes(112)] * 12
+
+    def test_host_reader_retains_actual_jobplan_resources(self):
+        """Produce from a real prepared step, then drop the entire JobPlan."""
+        payload = bytes(range(16))
+        job_exec_plan = [
+            {
+                "command": "ComputeOnHost",
+                "properties": {
+                    "ohandle": "correction",
+                    "size": "128",
+                    "ishape": ["0"],
+                    "ihandle": "",
+                    "hcm": self._payload_hcm(payload),
+                },
+            },
+            {
+                "command": "DataTransfer",
+                "properties": {
+                    "dirn": "false",
+                    "host_handle": "correction",
+                    "dev_ptr": "120259084288",
+                    "size": "128",
+                },
+            },
+            {
+                "command": "ComputeOnDevice",
+                "properties": {"job_bin_ptr": "120259084288"},
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = tpk().create_mock_spyrecode(tmpdir, job_exec_plan=job_exec_plan)
+            plan = torch_spyre._C.prepare_kernel(path)
+            # Only the real step's producer is launched. The mock program's
+            # device Compute must never execute, as its binary is not runnable.
+            result = torch_spyre._C._enqueue_jobplan_host_compute(plan, 0)
+            del plan
+        assert result.bytes() == payload + bytes(112)
+
+    def test_shared_program_concurrent_launches_match_cpu(self):
+        """A warmed kernel shares program storage across caller threads."""
+        torch._dynamo.reset()
+
+        def fn(x, y):
+            return torch.softmax(x * y + x, dim=-1)
+
+        torch.manual_seed(42)
+        host_inputs = [
+            tuple(torch.randn(64, 128, dtype=torch.float16) for _ in range(2))
+            for _ in range(8)
+        ]
+        device_inputs = [tuple(t.to("spyre") for t in pair) for pair in host_inputs]
+        compiled = torch.compile(fn, backend="inductor")
+        compiled(*device_inputs[0])
+        torch.spyre.synchronize()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            outputs = list(executor.map(lambda pair: compiled(*pair), device_inputs))
+        torch.spyre.synchronize()
+        for output, pair in zip(outputs, host_inputs):
+            torch.testing.assert_close(output.cpu(), fn(*pair), atol=0.01, rtol=0.1)
+
+    def test_rejected_dma_releases_launch_resources_and_ticket(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            plan = _build_d2h_jobplan(tmpdir, 120259084288, 128)
+            tensor = torch.empty(128, dtype=torch.float16, device="spyre")
+            torch.spyre.synchronize()
+            for kind in ("H2D", "D2HProgram", "D2HTensor"):
+                with self.subTest(kind=kind):
+                    result = torch_spyre._C._test_rejected_dma_lifetimes(
+                        plan, kind, [tensor]
+                    )
+                    assert result["error"] == "injected DMA admission rejection"
+                    assert result["resources_released"]
+                    assert result["ticket_released"]
+                    assert result["ticket_reacquired"]
+
+    @pytest.mark.skipif(
+        os.environ.get("FLEX_COMPUTE") != "NULL"
+        or os.environ.get("FLEX_DEVICE") != "MOCK1p0",
+        reason="synthetic programs require MOCK1p0 and native NULL compute",
+    )
+    def test_partial_admission_rejection_releases_orphans_and_turns(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            plan = _build_correction_readback_jobplan(tmpdir, b"\x37" * 16)
+            result = torch_spyre._C._test_rejected_dma_lifetimes(plan, "FinalD2H", [])
+            assert result["error"] == "injected DMA admission rejection"
+            assert result["resources_released"]
+            assert result["ticket_released"]
+            assert result["ticket_reacquired"]
+            # Accepted producers/uploads/Compute settled without poisoning the
+            # streams. The same program can claim both turns and run normally.
+            torch_spyre._C.launch_jobplan(plan, [])
+            torch.spyre.synchronize()
+
+    @pytest.mark.skipif(
+        os.environ.get("FLEX_COMPUTE") != "NULL"
+        or os.environ.get("FLEX_DEVICE") != "MOCK1p0",
+        reason="synthetic programs require MOCK1p0 and native NULL compute",
+    )
+    def test_different_programs_serialize_actual_producer_admission(self):
+        """The native seam pauses one actual launch after its first producer."""
+        with (
+            tempfile.TemporaryDirectory() as first,
+            tempfile.TemporaryDirectory() as second,
+        ):
+            plans = [
+                _build_correction_readback_jobplan(path, payload)
+                for path, payload in ((first, b"\x37" * 16), (second, b"\x53" * 16))
+            ]
+            result = torch_spyre._C._test_cross_program_admission(*plans)
+            assert result["producer_serialized"]
+            assert result["first_error"] == ""
+            assert result["second_error"] == ""
+            assert result["readbacks"] == [
+                b"\x37" * 16 + bytes(112),
+                b"\x53" * 16 + bytes(112),
+            ]
+            assert result["arena_busy_slots"] == result["arena_busy_slots_before"]
+            assert result["arena_waiting_groups"] == 0
+            assert result["scheduler_pending_tasks"] == 0
+            if min(result["backend_capacity"], result["arena_capacity"]) >= 2:
+                assert result["compound_computes"] == 2
+                assert result["separate_h2d"] == 0
+            else:
+                assert result["compound_computes"] == 0
+                assert result["separate_h2d"] == 4
+
+
+def _build_correction_readback_jobplan(tmpdir, payload):
+    exec_plan = []
+    for i in range(2):
+        exec_plan.extend(
+            [
+                {
+                    "command": "ComputeOnHost",
+                    "properties": {
+                        "ohandle": f"correction{i}",
+                        "size": "128",
+                        "ishape": ["0"],
+                        "ihandle": "",
+                        "hcm": TestLaunchJobPlan._payload_hcm(payload),
+                    },
+                },
+                {
+                    "command": "DataTransfer",
+                    "properties": {
+                        "dirn": "false",
+                        "host_handle": f"correction{i}",
+                        "dev_ptr": str(120259084288 + 128 * i),
+                        "size": "128",
+                    },
+                },
+            ]
+        )
+    exec_plan.extend(
+        [
+            {
+                "command": "ComputeOnDevice",
+                "properties": {"job_bin_ptr": "120259084544"},
+            },
+            {
+                "command": "DataTransfer",
+                "properties": {
+                    "dirn": "true",
+                    "host_handle": "readback",
+                    "dev_ptr": "120259084288",
+                    "size": "128",
+                },
+            },
+        ]
+    )
+    path = tpk().create_mock_spyrecode(tmpdir, job_exec_plan=exec_plan)
+    return torch_spyre._C.prepare_kernel(path)
 
 
 def _build_d2h_jobplan(tmpdir: str, dev_ptr: int, size_bytes: int):

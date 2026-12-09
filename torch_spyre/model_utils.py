@@ -76,7 +76,9 @@ import os
 import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Callable, NamedTuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Callable, Iterator, NamedTuple
 
 import torch
 from torch import nn
@@ -86,6 +88,7 @@ from torch_spyre._C import (
     ElementArrangement,
     SpyreTensorLayout,
     copy_tensor,
+    copy_tensor_ready,
     current_device,
     get_device_dtype,
     get_stream_from_pool,
@@ -106,6 +109,33 @@ logger = get_inductor_logger("model_utils")
 # work from only one thread, so the count stays well below that.
 _DEFAULT_UPLOAD_THREADS = 8
 _MAX_UPLOAD_THREADS = 16
+_source_ready_uploads: ContextVar[bool] = ContextVar(
+    "spyre_source_ready_uploads", default=False
+)
+
+
+@contextmanager
+def source_ready_uploads(source_ready: bool = True) -> Iterator[None]:
+    """Declare CPU input to DMA helpers fully materialized and stable at entry.
+
+    Use this around the transfer phase of a staged checkpoint loader, after
+    its CPU weights have been materialized and before any helper reads them.
+    The declaration permits eager native capture; no stream or event producer
+    may still be needed to populate the input. Each model upload carries the
+    declaration into its own helper thread. Nested scopes and failures restore
+    the previous declaration. Ordinary copies outside this scope borrow input.
+    """
+    token = _source_ready_uploads.set(source_ready)
+    try:
+        yield
+    finally:
+        _source_ready_uploads.reset(token)
+
+
+def _copy_upload(source: torch.Tensor, destination: torch.Tensor) -> None:
+    """Apply the caller's CPU-readiness contract at the native copy boundary."""
+    copy = copy_tensor_ready if _source_ready_uploads.get() else copy_tensor
+    copy(source, destination, non_blocking=False)
 
 
 def _ensure_spyre_runtime() -> None:
@@ -163,7 +193,7 @@ def _dma_to_spyre_default(
     dst = spyre_empty_with_layout(
         cpu_tensor.size(), cpu_tensor.stride(), dev_dtype, layout, device=device
     )
-    copy_tensor(cpu_tensor, dst, non_blocking=False)
+    _copy_upload(cpu_tensor, dst)
     return dst
 
 
@@ -198,7 +228,7 @@ def _dma_to_spyre_dim_order_swapped(
     dst = spyre_empty_with_layout(
         weight.size(), weight.stride(), dev_dtype, layout, device=device
     )
-    copy_tensor(weight, dst, non_blocking=False)
+    _copy_upload(weight, dst)
     return dst
 
 
@@ -269,7 +299,7 @@ def _dma_to_spyre_indirect_access(
     dst = spyre_empty_with_layout(
         weight.size(), weight.stride(), dev_dtype, layout, device=device
     )
-    copy_tensor(weight, dst, non_blocking=False)
+    _copy_upload(weight, dst)
     return dst
 
 
@@ -316,7 +346,7 @@ def _dma_to_spyre_fp8_kernel(
     dst = spyre_empty_with_layout(
         weight.size(), weight.stride(), torch.float8_e4m3fn, layout
     )
-    copy_tensor(weight, dst, non_blocking=False)
+    _copy_upload(weight, dst)
     return dst
 
 
@@ -373,7 +403,7 @@ def zeros_qfp8wt(
     dst = spyre_empty_with_layout(
         host.size(), host.stride(), torch.float8_e4m3fn, layout, device=target
     )
-    copy_tensor(host, dst, non_blocking=False)
+    _copy_upload(host, dst)
     return dst
 
 
@@ -415,7 +445,7 @@ def dma_moe_expert_weight_to_spyre(
     dst = spyre_empty_with_layout(
         weight.size(), weight.stride(), dev_dtype, layout, device=device
     )
-    copy_tensor(weight, dst, non_blocking=False)
+    _copy_upload(weight, dst)
     return dst
 
 
@@ -451,7 +481,7 @@ def dma_moe_per_expert_scale_to_spyre(
     dst = spyre_empty_with_layout(
         widened.size(), widened.stride(), dev_dtype, layout, device=device
     )
-    copy_tensor(widened, dst, non_blocking=False)
+    _copy_upload(widened, dst)
     return dst
 
 
@@ -477,6 +507,8 @@ class _Upload(NamedTuple):
     run: Callable[[], tuple[torch.Tensor, str]]
     # The other (module, name) slots holding the same parameter (tied weights).
     ties: list[tuple[nn.Module, str]]
+    # ContextVar values do not automatically propagate to helper threads.
+    source_ready: bool = False
 
 
 def _transfer_module(
@@ -486,6 +518,7 @@ def _transfer_module(
     prefix: str = "",
     use_fp8_weights: bool = False,
     seen: set[int] | None = None,
+    source_ready: bool = False,
 ) -> None:
     """Recursively list ``module``'s params/buffers to move to Spyre.
 
@@ -521,7 +554,15 @@ def _transfer_module(
 
     for child_name, child in module.named_children():
         child_prefix = f"{prefix}.{child_name}" if prefix else child_name
-        _transfer_module(child, dtype, uploads, child_prefix, use_fp8_weights, seen)
+        _transfer_module(
+            child,
+            dtype,
+            uploads,
+            child_prefix,
+            use_fp8_weights,
+            seen,
+            source_ready=source_ready,
+        )
 
     is_linear = isinstance(module, nn.Linear)
     is_embedding = isinstance(module, nn.Embedding)
@@ -562,14 +603,16 @@ def _transfer_module(
             prefix,
             use_fp8_weights,
         )
-        uploads.append(_Upload(module, name, path, param.requires_grad, run, []))
+        uploads.append(
+            _Upload(module, name, path, param.requires_grad, run, [], source_ready)
+        )
 
     for name, buf in list(module._buffers.items()):
         if buf is None or buf.device.type == DEVICE_NAME:
             continue
         run = functools.partial(_upload_buffer, buf, dtype)
         path = f"{prefix}.{name}" if prefix else name
-        uploads.append(_Upload(module, name, path, None, run, []))
+        uploads.append(_Upload(module, name, path, None, run, [], source_ready))
 
 
 def _upload_parameter(
@@ -707,6 +750,12 @@ def _put_upload(
             module._parameters[name] = new
 
 
+def _run_one_upload(upload: _Upload) -> tuple[torch.Tensor, str]:
+    """Restore one upload's declaration on the Python helper thread."""
+    with source_ready_uploads(upload.source_ready):
+        return upload.run()
+
+
 def _run_uploads(
     uploads: list[_Upload], counts: dict[str, int], num_threads: int
 ) -> None:
@@ -724,7 +773,7 @@ def _run_uploads(
     if threads <= 1:
         while pending:
             upload = pending.popleft()
-            _put_upload(upload, upload.run(), counts)
+            _put_upload(upload, _run_one_upload(upload), counts)
         return
 
     with ThreadPoolExecutor(
@@ -733,7 +782,7 @@ def _run_uploads(
         initializer=_start_upload_thread,
         initargs=(current_device(),),
     ) as pool:
-        futures = {pool.submit(upload.run): upload for upload in pending}
+        futures = {pool.submit(_run_one_upload, upload): upload for upload in pending}
         pending.clear()
         try:
             for future in as_completed(futures):
@@ -748,6 +797,7 @@ def load_model_to_spyre(
     dtype: torch.dtype | None = None,
     use_fp8_weights: bool = False,
     num_threads: int | None = None,
+    source_ready: bool = False,
 ) -> nn.Module:
     """Transfer model to Spyre with optimal weight layout.
 
@@ -794,6 +844,12 @@ def load_model_to_spyre(
                          loaded with KERNEL layout and ``QFP8WT`` arrangement.
                          Use this for pre-quantized FP8 model checkpoints.
         num_threads: Upload threads (optional); see above.
+        source_ready: Explicitly declare parameters and buffers fully
+                      materialized and stable on CPU at helper entry, with no
+                      pending stream/event producer. Enables immediate source
+                      capture for listed uploads. Defaults to borrowed input;
+                      also inherits an enclosing :func:`source_ready_uploads`
+                      scope. Custom ``_apply`` remains governed by that scope.
     """
     if dtype is not None:
         _validate_target_dtype(dtype)
@@ -802,7 +858,13 @@ def load_model_to_spyre(
 
     counts = {"linear": 0, "fp8_kernel": 0, "embedding": 0, "other": 0, "buffer": 0}
     uploads: list[_Upload] = []
-    _transfer_module(model, dtype, uploads, use_fp8_weights=use_fp8_weights)
+    _transfer_module(
+        model,
+        dtype,
+        uploads,
+        use_fp8_weights=use_fp8_weights,
+        source_ready=source_ready or _source_ready_uploads.get(),
+    )
     threads = _upload_thread_count(num_threads)
     _run_uploads(uploads, counts, threads)
     logger.info(

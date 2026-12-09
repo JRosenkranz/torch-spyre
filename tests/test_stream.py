@@ -14,6 +14,8 @@
 
 # Owner(s): ["module: stream"]
 
+import os
+
 import torch
 import torch_spyre
 from torch.testing._internal.common_utils import run_tests, TestCase
@@ -27,6 +29,83 @@ class TestSpyreStream(TestCase):
         super().setUp()
         torch.manual_seed(0xAFFE)
         self.device = torch.device("spyre")
+
+    def test_async_host_stats_reports_independent_modes(self):
+        torch.spyre.synchronize()
+        stats = torch_spyre._C.async_host_stats()
+        assert stats["async_enabled"] == (
+            os.environ.get("FLEX_ASYNC_HOST_ENGINE", "0") == "1"
+        )
+        assert stats["async_dma_prep_enabled"] == (
+            os.environ.get("FLEX_ASYNC_DMA_PREP", "0") == "1"
+        )
+        assert stats["host_threads"] == (
+            0
+            if not any((stats["async_enabled"], stats["async_dma_prep_enabled"]))
+            else int(os.environ.get("FLEX_ASYNC_HOST_THREADS", "1"))
+        )
+        for field in (
+            "scheduler_pending_tasks",
+            "host_queued_tasks",
+            "host_active_tasks",
+            "backend_queued_tasks",
+            "backend_active_tasks",
+            "staging_bytes",
+        ):
+            assert stats[field] == 0
+        for field, value in stats.items():
+            assert isinstance(value, (int, bool)), field
+            assert value >= 0, field
+
+    def test_pageable_nonblocking_cpu_value_copy_snapshots_sources(self):
+        """The pageable CPU-value entry point requires ready bytes at entry."""
+        for strided in (False, True):
+            with self.subTest(strided=strided):
+                backing = torch.arange(128 if strided else 64, dtype=torch.float16)
+                source = backing[::2] if strided else backing
+                expected = source.clone()
+                destination = torch.empty(64, dtype=torch.float16, device="spyre")
+                destination.copy_(source, non_blocking=True)
+                backing.fill_(-99)
+                del source, backing
+                torch.spyre.synchronize()
+                torch.testing.assert_close(destination.cpu(), expected, atol=0, rtol=0)
+
+    def test_ready_h2d_captures_pageable_and_pinned_sources(self):
+        """Explicit ready input can be dropped or mutated after native admission."""
+        for pinned in (False, True):
+            for strided in (False, True):
+                with self.subTest(pinned=pinned, strided=strided):
+                    backing = torch.arange(128 if strided else 64, dtype=torch.float16)
+                    if pinned:
+                        backing = backing.pin_memory()
+                    source = backing[::2] if strided else backing
+                    expected = source.clone()
+                    destination = torch.empty(64, dtype=torch.float16, device="spyre")
+                    torch_spyre._C.copy_tensor_ready(
+                        source, destination, non_blocking=True
+                    )
+                    backing.fill_(-99)
+                    del source, backing
+                    torch.spyre.synchronize()
+                    torch.testing.assert_close(
+                        destination.cpu(), expected, atol=0, rtol=0
+                    )
+
+    def test_ready_copy_failure_restores_borrowed_policy(self):
+        """A caller-side copy error cannot leave later pinned copies ready."""
+        source = torch.arange(64, dtype=torch.float16).pin_memory()
+        wrong_shape = torch.empty(128, dtype=torch.float16, device="spyre")
+        with self.assertRaises(RuntimeError):
+            torch_spyre._C.copy_tensor_ready(source, wrong_shape)
+        destination = torch.empty(64, dtype=torch.float16, device="spyre")
+        torch.spyre.synchronize()
+        before = torch_spyre._C.async_host_stats()
+        torch_spyre._C.copy_tensor(source, destination)
+        after = torch_spyre._C.async_host_stats()
+        if not after["async_dma_prep_enabled"]:
+            assert after["dma_prep_inline"] == before["dma_prep_inline"]
+        torch.testing.assert_close(destination.cpu(), source, atol=0, rtol=0)
 
     def test_legacy_stream_creation_with_device(self):
         """Test creating stream using legacy torch.spyre.Stream API with device."""

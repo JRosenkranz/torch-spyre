@@ -278,8 +278,9 @@ void JobPlanBuilder::executeAllocate(const nlohmann::json& cmd) {
   c10::DataPtr allocated_ptr = allocator.allocate(static_size, directive);
 
   job_allocation_.emplace_back(
-      std::move(static_cast<SharedOwnerCtx*>(allocated_ptr.get_context())
-                    ->composite_addr));
+      static_cast<SharedOwnerCtx*>(allocated_ptr.get_context())
+          ->composite_addr.clone_non_owning());
+  program_storage_->allocations.push_back(std::move(allocated_ptr));
 
   dynamic_size_ = dynamic_size;
 }
@@ -319,9 +320,25 @@ void JobPlanBuilder::executeInitTransfer(const nlohmann::json& cmd) {
   job_allocation_.emplace_back(
       compute_offset_address(job_allocation_.at(0), dev_ptr, init_size));
 
-  stream_.copyProgramAsync(
-      const_cast<void*>(static_cast<const void*>(inits_.back().data())),
-      &job_allocation_.back());
+  struct InitialUploadResources {
+    std::shared_ptr<ProgramStorage> program;
+    std::string source;
+    flex::CompositeAddress address;
+  };
+  auto owner = std::make_shared<InitialUploadResources>(
+      InitialUploadResources{program_storage_, inits_.back(),
+                             job_allocation_.back().clone_non_owning()});
+  std::unique_ptr<flex::DmaParams, decltype(&flex::destroyDmaParams)> params(
+      flex::createDmaParamsWithHostCapacity(
+          owner->source.data(), init_size, /*to_device=*/true, &owner->address,
+          owner->source.size(), /*dci=*/nullptr, /*iova=*/nullptr,
+          /*use_compute_pipeline=*/false, /*pipeline_barrier=*/false,
+          /*skip_hazard=*/false, owner),
+      flex::destroyDmaParams);
+  params->resource_owner = owner;
+  // This private copied string is fully materialized and has no stream writer.
+  params->host_endpoint.source_policy = flex::H2DSourcePolicy::SnapshotReady;
+  stream_.launchH2D(params.get());
 }
 
 void JobPlanBuilder::executeJobPreparationPlan() {
@@ -538,6 +555,7 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnHostWithH2D(
 
   // Parse ihandle
   const void* inp_ptr = nullptr;
+  std::shared_ptr<const void> input_owner;
   TORCH_CHECK(hc_props.contains("ihandle"),
               "ComputeOnHost command missing 'ihandle' property");
   std::string ihandle = hc_props["ihandle"].get<std::string>();
@@ -546,6 +564,7 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnHostWithH2D(
     TORCH_CHECK(it != pinned_buffer_map_.end(), "ihandle '", ihandle,
                 "' not found in pinned buffer map");
     inp_ptr = it->second->data();
+    input_owner = it->second;
   }
 
   // Parse hcm JSON
@@ -592,7 +611,8 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnHostWithH2D(
 
   return std::make_unique<JobPlanStepHostCompute>(
       std::move(hcm_data), correction_size, std::move(device_address), inp_ptr,
-      std::move(ishape), address_table_bytes, std::move(reads_input));
+      std::move(ishape), address_table_bytes, std::move(reads_input),
+      std::move(input_owner));
 }
 
 std::unique_ptr<JobPlanStep> JobPlanBuilder::translateDataTransfer(
@@ -808,7 +828,8 @@ std::unique_ptr<JobPlan> JobPlanBuilder::translateJobExecPlan() {
               {},                          // expected_input_shapes
               std::move(pinned_buffers),   // pinned_buffers
               std::move(inits_),
-              dynamic_size_});
+              dynamic_size_,
+              std::move(program_storage_)});
 }
 
 JobPlanBuilder::ValidationResult JobPlanBuilder::validate(

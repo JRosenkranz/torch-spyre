@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <flex/telemetry/aiupti_runtime_cbid.hpp>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -345,6 +346,12 @@ inline std::string runtimeCbidName(AIUpti_runtime_api_trace_cbid cbid) {
       return "aiuSubmitP2PFirmwareWait";
     case AIUPTI_RUNTIME_TRACE_CBID_VF_DLM_MESSAGE:
       return "aiuVfDlmMessage";
+    case static_cast<AIUpti_runtime_api_trace_cbid>(static_cast<uint8_t>(
+        flex::aiupti::AIUpti_runtime_api_trace_cbid::HOST_CORRECTION_EXECUTE)):
+      return "AIUPTI_RUNTIME_TRACE_CBID_HOST_CORRECTION_EXECUTE";
+    case static_cast<AIUpti_runtime_api_trace_cbid>(static_cast<uint8_t>(
+        flex::aiupti::AIUpti_runtime_api_trace_cbid::H2D_PREPARE_EXECUTE)):
+      return "AIUPTI_RUNTIME_TRACE_CBID_H2D_PREPARE_EXECUTE";
     default:
       break;
   }

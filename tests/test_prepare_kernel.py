@@ -590,6 +590,22 @@ class TestPrepareKernel:
                 job_plan.get_step_pipeline_barrier(i)
                 for i in range(job_plan.num_steps())
             )
+            # Use the same real-plan grouping function as launch admission.
+            # Backend capacity and arena depth independently constrain batching.
+            for backend_capacity, arena_depth in ((3, 2), (2, 3), (3, 3), (0, 3)):
+                groups = torch_spyre._C._test_jobplan_correction_groups(
+                    job_plan, backend_capacity, arena_depth
+                )
+                batch = num_corrections <= min(backend_capacity, arena_depth)
+                expected = (
+                    [{"begin": 0, "sizes": [256] * num_corrections, "batch": True}]
+                    if batch
+                    else [
+                        {"begin": i, "sizes": [256], "batch": False}
+                        for i in range(num_corrections)
+                    ]
+                )
+                assert groups == expected
 
     def test_prepare_emits_bare_split_triple(self):
         """prepare emits the bare split triple, independent of the flag.

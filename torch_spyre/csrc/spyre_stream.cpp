@@ -21,14 +21,21 @@
 #include <c10/core/Stream.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <flex/flex.hpp>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -45,6 +52,135 @@
 #include "spyre_tensor_impl.h"
 
 namespace spyre {
+
+namespace {
+
+// Test observers belong only to the invoking native caller. Neither params
+// nor runtime workers retain them, and the scoped guard restores TLS on exit.
+struct AdmissionTestProbe {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool pause_first_host = false;
+  bool first_host_paused = false;
+  bool resume_host = false;
+  bool gate_before_groups = false;
+  bool allow_groups = false;
+  bool abort_groups = false;
+  bool producer_waiting = false;
+  bool producer_entered = false;
+  bool finished = false;
+  bool reject_h2d = false;
+  bool reject_d2h = false;
+  std::weak_ptr<LaunchResources> resources;
+  std::weak_ptr<flex::HostAdmissionReservation> ticket;
+  size_t requested_tasks = 0;
+  size_t requested_bytes = 0;
+  size_t compound_computes = 0;
+  size_t separate_h2d = 0;
+
+  void recordProducerWait() {
+    std::lock_guard<std::mutex> lock(mutex);
+    producer_waiting = true;
+    cv.notify_all();
+  }
+  void enterProducer() {
+    std::unique_lock<std::mutex> lock(mutex);
+    producer_entered = true;
+    cv.notify_all();
+    if (gate_before_groups) {
+      cv.wait(lock, [&] { return allow_groups || abort_groups; });
+      if (abort_groups)
+        throw std::runtime_error("test aborted competing admission");
+    }
+  }
+  void afterHost() {
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!pause_first_host || first_host_paused) return;
+    first_host_paused = true;
+    cv.notify_all();
+    cv.wait(lock, [&] { return resume_host; });
+  }
+  void finish() {
+    std::lock_guard<std::mutex> lock(mutex);
+    finished = true;
+    cv.notify_all();
+  }
+  void release(bool abort) {
+    std::lock_guard<std::mutex> lock(mutex);
+    resume_host = true;
+    allow_groups = !abort;
+    abort_groups = abort;
+    cv.notify_all();
+  }
+};
+thread_local AdmissionTestProbe* admission_test_probe = nullptr;
+thread_local flex::H2DSourcePolicy h2d_source_policy =
+    flex::H2DSourcePolicy::Borrowed;
+
+class ScopedAdmissionTestProbe {
+ public:
+  explicit ScopedAdmissionTestProbe(AdmissionTestProbe* probe)
+      : previous_(admission_test_probe) {
+    admission_test_probe = probe;
+  }
+  ~ScopedAdmissionTestProbe() {
+    admission_test_probe = previous_;
+  }
+
+ private:
+  AdmissionTestProbe* previous_;
+};
+
+// Both turns use only short physical mutex holds. Caller-side waits occur
+// with those mutexes unlocked, and workers acquire neither logical turn.
+class LaunchAdmissionTurn {
+ public:
+  explicit LaunchAdmissionTurn(std::shared_ptr<LaunchAdmissionState> state,
+                               bool producer = false)
+      : state_(std::move(state)) {
+    std::unique_lock<std::mutex> lock(state_->admission_mutex);
+    if (producer && state_->admission_active && admission_test_probe) {
+      admission_test_probe->recordProducerWait();
+    }
+    state_->admission_cv.wait(lock, [&] { return !state_->admission_active; });
+    state_->admission_active = true;
+  }
+  ~LaunchAdmissionTurn() {
+    {
+      std::lock_guard<std::mutex> lock(state_->admission_mutex);
+      state_->admission_active = false;
+    }
+    state_->admission_cv.notify_all();
+  }
+  LaunchAdmissionTurn(const LaunchAdmissionTurn&) = delete;
+  LaunchAdmissionTurn& operator=(const LaunchAdmissionTurn&) = delete;
+
+ private:
+  std::shared_ptr<LaunchAdmissionState> state_;
+};
+
+std::shared_ptr<LaunchAdmissionState> producerAdmissionState(
+    const SpyreStream& stream, flex::RuntimeStream* handle);
+
+struct PendingCorrectionCleanup {
+  LaunchContext& ctx;
+  ~PendingCorrectionCleanup() {
+    ctx.correction_reservation.reset();
+    ctx.program_corrections.clear();
+  }
+};
+
+}  // namespace
+
+H2DSourcePolicyScope::H2DSourcePolicyScope(flex::H2DSourcePolicy policy)
+    : previous_(h2d_source_policy) {
+  h2d_source_policy = policy;
+}
+
+H2DSourcePolicyScope::~H2DSourcePolicyScope() {
+  h2d_source_policy = previous_;
+}
+
 namespace {
 
 // Bound the device descriptor to the whole sticks covering the view, then
@@ -141,6 +277,9 @@ struct StreamPool {
   // keying by (c10::DeviceIndex, c10::StreamId) so each device has its own
   // handles.
   std::unordered_map<c10::StreamId, flex::RuntimeStream*> stream_handle_map;
+  // Bounded by the registered stream pool; these states own no runtime handles.
+  std::unordered_map<c10::StreamId, std::shared_ptr<LaunchAdmissionState>>
+      producer_admission_states;
 
   // Per-device initialization flags
   std::unordered_map<c10::DeviceIndex, std::once_flag> device_init_flags;
@@ -155,6 +294,19 @@ struct StreamPool {
 StreamPool& getStreamPool() {
   static StreamPool pool;
   return pool;
+}
+
+std::shared_ptr<LaunchAdmissionState> producerAdmissionState(
+    const SpyreStream& stream, flex::RuntimeStream* handle) {
+  auto& pool = getStreamPool();
+  std::unique_lock<std::shared_mutex> lock(pool.mutex);
+  const auto registered = pool.stream_handle_map.find(stream.id());
+  TORCH_CHECK(registered != pool.stream_handle_map.end() &&
+                  registered->second == handle,
+              "Producer admission requires the registered runtime stream");
+  auto& state = pool.producer_admission_states[stream.id()];
+  if (!state) state = std::make_shared<LaunchAdmissionState>();
+  return state;
 }
 
 thread_local std::unordered_map<c10::DeviceIndex, c10::StreamId>
@@ -266,6 +418,18 @@ void SpyreStream::copyAsync(const at::Tensor& src, const at::Tensor& dst,
     // complete accessible extent rather than the tensor's logical view.
     void* cpu_ptr = const_cast<void*>(cpu_tensor->storage().data());
     const size_t host_capacity = cpu_tensor->storage().nbytes();
+    auto source_policy = flex::H2DSourcePolicy::Borrowed;
+    if (host2device) {
+      source_policy = h2d_source_policy;
+      const auto* allocator =
+          static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
+      if (stage_pageable_h2d && !allocator->isPinnedPtr(cpu_ptr)) {
+        // This higher-level pageable nonblocking CPU-value entry point
+        // explicitly requires ready bytes, preserving its post-return
+        // mutation/drop contract. Stream-produced inputs use Borrowed copies.
+        source_policy = flex::H2DSourcePolicy::SnapshotReady;
+      }
+    }
 
     // Get SpyreTensorLayout using the public API
     SpyreTensorLayout stl = get_spyre_tensor_layout(*dev_tensor);
@@ -320,36 +484,15 @@ void SpyreStream::copyAsync(const at::Tensor& src, const at::Tensor& dst,
             ? nullptr
             : &dci;
 
-    // Without a DCI, flex reads a pageable H2D source on the scheduler thread
-    // after this returns. A non-blocking caller may reuse the source right
-    // away, so copy it into a pinned buffer now; the pinned DMA then skips
-    // flex's own shadow-buffer copy. The identity checks above guarantee a
-    // dense source starting at the storage base and spanning dev_total_size.
-    if (host2device && dci_arg == nullptr && stage_pageable_h2d &&
-        dev_total_size > 0) {
-      auto* pinned =
-          static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
-      if (!pinned->isPinnedPtr(cpu_ptr)) {
-        c10::DataPtr staged;
-        try {
-          staged = pinned->allocate(dev_total_size);
-        }
-        catch (const std::exception& error) {
-          TORCH_WARN_ONCE("Spyre non-blocking H2D: no pinned staging buffer (",
-                          error.what(),
-                          "); converting on the calling thread instead.");
-        }
-        if (staged) {
-          std::memcpy(staged.get(), cpu_ptr, dev_total_size);
-          // copyAsyncImpl's pinned branch holds the buffer until completion.
-          copyAsyncImpl(staged.get(), dev_total_size, allocation, nullptr,
-                        host2device);
-          return;
-        }
-        // The conversion path stages the source before returning.
-        dci_arg = &dci;
-      }
-    }
+    // Flex captures explicitly ready input before return; borrowed CPU reads
+    // wait for stream predecessors. Native owners cover either lifetime.
+    struct TensorCopyResources {
+      c10::Storage device_storage;
+      std::shared_ptr<const flex::CompositeAddress> address;
+    };
+    auto resources = std::make_shared<TensorCopyResources>(TensorCopyResources{
+        dev_tensor->storage(), std::make_shared<flex::CompositeAddress>(
+                                   allocation->clone_non_owning())});
 
     // The narrowed-range path is a conversion-path optimization: it rebases
     // the DCI onto the sticks covering the view. It has nothing to offer a
@@ -359,28 +502,22 @@ void SpyreStream::copyAsync(const at::Tensor& src, const at::Tensor& dst,
       if (auto range = narrowD2HRange(dci, stl, *allocation)) {
         // Flex clones the descriptor when enqueuing; the tensor continues to
         // own the underlying allocation, just as in the full-storage path.
-        copyAsyncImpl(cpu_ptr, host_capacity, &*range, &dci, host2device,
-                      std::make_shared<c10::Storage>(cpu_tensor->storage()));
+        resources->address =
+            std::make_shared<flex::CompositeAddress>(range->clone_non_owning());
+        copyAsyncImpl(
+            cpu_ptr, host_capacity, resources->address.get(), &dci, host2device,
+            std::make_shared<c10::Storage>(cpu_tensor->storage()), resources);
         return;
       }
     }
 
-    // Hold the host storage alive across the DMA when flex will touch the
-    // user pages after launchOperation returns: that is every D2H (the raw
-    // DMA or the conversion's write-back runs on the scheduler thread) and
-    // any DCI-less H2D (with the DCI stripped there is no caller-thread
-    // staging copy, so the scheduler thread reads the source pages
-    // directly). Hold c10::Storage rather than at::Tensor: a tensor copy
-    // shares the TensorImpl, which resize_/set_ mutate in place by swapping
-    // in a new storage -- the old pages would be freed under the in-flight
-    // DMA. The pinned branches in copyAsyncImpl replace this token with the
-    // pinned-buffer owner.
-    std::shared_ptr<void> host_lifetime;
-    if (device2host || dci_arg == nullptr) {
-      host_lifetime = std::make_shared<c10::Storage>(cpu_tensor->storage());
-    }
-    copyAsyncImpl(cpu_ptr, host_capacity, allocation, dci_arg, host2device,
-                  std::move(host_lifetime));
+    // Native storage owners survive TensorImpl resize_/set_ and can be
+    // released by DMA completion workers without Python destructors. The
+    // pinned branches replace the host token with the pinned-buffer owner.
+    auto host_lifetime = std::make_shared<c10::Storage>(cpu_tensor->storage());
+    copyAsyncImpl(cpu_ptr, host_capacity, resources->address.get(), dci_arg,
+                  host2device, std::move(host_lifetime), resources,
+                  source_policy);
 
   } else {
     TORCH_CHECK(false, "Unsupported copy types: src on ", src.device(),
@@ -407,14 +544,15 @@ SpyreStreamError SpyreStream::getError() const {
 void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
                                 const flex::CompositeAddress* device_address,
                                 const DataConversionInfo* dci, bool host2device,
-                                std::shared_ptr<void> host_lifetime) const {
+                                std::shared_ptr<void> host_lifetime,
+                                std::shared_ptr<void> resource_owner,
+                                flex::H2DSourcePolicy source_policy) const {
   // Wrap dci in shared_ptr for flex API
   auto dci_ptr = dci ? std::make_shared<data_conversion_info>(*dci) : nullptr;
 
-  // A pinned CPU source/destination skips flex's IOMMU shadow-buffer path:
-  // the pre-mapped pinned buffer is submitted directly. The allocation state
-  // rides along as host_lifetime so the buffer outlives in-flight DMA even if
-  // the caller drops the tensor right after a non-blocking copy.
+  // Borrowed raw pinned input keeps the pre-mapped direct path. Explicitly
+  // ready input can instead be captured by Flex. Retain the allocation state
+  // through any read or DMA that still uses its mapping.
   auto* allocator =
       static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
   const auto pinned_allocation = allocator->retain(cpu_ptr);
@@ -450,6 +588,8 @@ void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
                                      host2device, device_address,
                                      std::move(dci_ptr));
     }
+    params->host_endpoint.source_policy = source_policy;
+    params->resource_owner = std::move(resource_owner);
     try {
       launchH2D(params);
     }
@@ -481,6 +621,7 @@ void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
           /*pipeline_barrier=*/false,
           /*skip_hazard=*/false, std::move(host_lifetime));
     }
+    params->resource_owner = std::move(resource_owner);
     try {
       launchD2H(params);
     }
@@ -493,15 +634,22 @@ void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
 }
 
 void SpyreStream::launchH2D(flex::DmaParams* params) const {
+  if (admission_test_probe && admission_test_probe->reject_h2d) {
+    throw std::runtime_error("injected DMA admission rejection");
+  }
   TORCH_DCHECK_EQ(static_cast<int>(params->getType()),
                   static_cast<int>(flex::RuntimeOperationType::H2D))
       << "launchH2D called with params tagged as D2H — check createDmaParams' "
          "to_device argument";
   RECORD_FUNCTION("launch::H2D", {});
   resolveRuntimeHandle()->launchOperation(params);
+  if (admission_test_probe) ++admission_test_probe->separate_h2d;
 }
 
 void SpyreStream::launchD2H(flex::DmaParams* params) const {
+  if (admission_test_probe && admission_test_probe->reject_d2h) {
+    throw std::runtime_error("injected DMA admission rejection");
+  }
   TORCH_DCHECK_EQ(static_cast<int>(params->getType()),
                   static_cast<int>(flex::RuntimeOperationType::D2H))
       << "launchD2H called with params tagged as H2D — check createDmaParams' "
@@ -513,6 +661,9 @@ void SpyreStream::launchD2H(flex::DmaParams* params) const {
 void SpyreStream::launchCompute(flex::ComputeParams* params) const {
   RECORD_FUNCTION("launch::Compute", {});
   resolveRuntimeHandle()->launchOperation(params);
+  if (admission_test_probe && !params->program_corrections.empty()) {
+    ++admission_test_probe->compound_computes;
+  }
 }
 
 void SpyreStream::launchHostCallback(flex::HostCallbackParams* params) const {
@@ -536,20 +687,59 @@ flex::HostComputeBuffer* SpyreStream::launchHostCompute(
   return resolveRuntimeHandle()->launchOperation(params);
 }
 
-void SpyreStream::launch(const JobPlan& plan,
-                         const std::vector<at::Tensor>& args,
-                         std::vector<SymbolicArg> symbolic_args) const {
-  // Validate all tensors are on Spyre device
+flex::HostAdmissionHandle SpyreStream::reserveHostAdmission(
+    size_t max_tasks, size_t max_bytes) const {
+  return resolveRuntimeHandle()->reserveHostAdmission(max_tasks, max_bytes);
+}
+
+LaunchContext SpyreStream::captureLaunchInputs(
+    const JobPlan& plan, const std::vector<at::Tensor>& args,
+    std::vector<SymbolicArg> symbolic_args) {
+  LaunchContext ctx;
+  ctx.resources = std::make_shared<LaunchResources>();
+  ctx.resources->program = plan.program_storage;
+  ctx.symbolic_args = std::move(symbolic_args);
   for (size_t i = 0; i < args.size(); ++i) {
     TORCH_CHECK(args[i].is_privateuseone(), "SpyreStream::launch: argument ", i,
                 " must be on Spyre device, got ", args[i].device());
+    // Storage remains stable even if the caller changes the TensorImpl after
+    // admission. Address descriptors are copied; the allocation stays owned
+    // by this native Storage token through its final consumer.
+    ctx.resources->tensor_storage.push_back(args[i].storage());
+    ctx.resources->tensor_addresses.push_back(
+        std::make_shared<flex::CompositeAddress>(
+            get_composite_address(args[i])->clone_non_owning()));
   }
+  if (ctx.symbolic_args.empty()) {
+    for (const auto& address : ctx.resources->tensor_addresses) {
+      ctx.resolved_symbolic_args.push_back(address.get());
+    }
+  } else {
+    ctx.resolved_symbolic_args =
+        JobPlanStepHostCompute::resolveSymbolicArgs(args, ctx.symbolic_args);
+    for (size_t i = 0; i < ctx.symbolic_args.size(); ++i) {
+      const auto& arg = ctx.symbolic_args[i];
+      if (arg.kind == SymbolicArgKind::kAddress) {
+        ctx.resolved_symbolic_args[i] =
+            ctx.resources->tensor_addresses.at(arg.tensor_id).get();
+      }
+    }
+  }
+  return ctx;
+}
 
+void SpyreStream::launch(const JobPlan& plan,
+                         const std::vector<at::Tensor>& args,
+                         std::vector<SymbolicArg> symbolic_args) const {
+  launch(plan, captureLaunchInputs(plan, args, std::move(symbolic_args)));
+}
+
+void SpyreStream::launch(const JobPlan& plan, LaunchContext ctx) const {
   // Two-stream overlap topology:
   //   S_dev  = this stream (the default) — Compute (+ D2H).
   //   S_prep = the persistent host-compute stream — HostCompute + separate H2D.
   // Batched correction uploads instead travel with their compute on S_dev.
-  // HostCompute runs inline on the caller; only uploads and compute are queued.
+  // HostCompute and its consumer retain owned inputs and correction state.
   // S_dev compute can overlap preparation for subsequent launches. Every op
   // keeps pipeline_barrier=true (per-stream FIFO). S_prep must be the same
   // persistent flex handle each launch: getHostComputeStreamById is a pure
@@ -558,11 +748,6 @@ void SpyreStream::launch(const JobPlan& plan,
   const SpyreStream s_prep =
       getHostComputeStreamById(kHostComputeStreamStartPerDevice, device());
 
-  // Create launch context with tensor arguments and typed symbolic payload.
-  // symbolic_args is moved in so the closure in
-  // JobPlanStepHostCompute::construct can capture it by value without an extra
-  // copy.
-  LaunchContext ctx{args, std::move(symbolic_args)};
   const size_t max_corrections =
       s_dev.resolveRuntimeHandle()->maxProgramCorrections();
 
@@ -581,6 +766,7 @@ void SpyreStream::launch(const JobPlan& plan,
                                         flex::MemoryType::CompilerReserved);
     ctx.dynamic_alloc = std::make_shared<c10::DataPtr>(
         allocator.allocate(plan.dynamic_size, directive));
+    ctx.resources->dynamic_alloc = ctx.dynamic_alloc;
   }
 
   // Split Prep-role steps onto S_prep only when the flex tracker is on; flex
@@ -589,35 +775,280 @@ void SpyreStream::launch(const JobPlan& plan,
   // This switch controls stream splitting only: eligible correction batching is
   // enabled in both topologies, including the single-stream path.
   const bool should_split = get_hazard_tracker_enabled();
+  const SpyreStream& producer = should_split ? s_prep : s_dev;
+  auto* producer_handle = producer.resolveRuntimeHandle();
+  const size_t arena_capacity = producer_handle->correctionArenaCapacity();
+  struct CorrectionAdmission {
+    bool batch = false;
+    size_t upload_bytes = 0;
+  };
+  std::vector<CorrectionAdmission> admissions(plan.steps.size());
+  // Validate every size before reserving or submitting anything. An oversized
+  // compound group uses separate uploads, each with a supported reservation.
+  size_t host_tasks = 0;
+  size_t staging_bytes = 0;
+  for (const auto& step : plan.steps) {
+    size_t bytes = 0;
+    if (const auto* host =
+            dynamic_cast<const JobPlanStepHostCompute*>(step.get())) {
+      producer_handle->validateCorrectionSizes({host->correctionSize()});
+      bytes = host->correctionSize();
+      ++host_tasks;
+    } else if (const auto* h2d =
+                   dynamic_cast<const JobPlanStepH2D*>(step.get())) {
+      const size_t extent = h2d->transferSize();
+      TORCH_CHECK(extent <= std::numeric_limits<size_t>::max() / 2,
+                  "JobPlan raw H2D staging size overflow");
+      bytes = 2 * extent;
+      ++host_tasks;
+    }
+    TORCH_CHECK(bytes <= std::numeric_limits<size_t>::max() - staging_bytes,
+                "JobPlan host staging size overflow");
+    staging_bytes += bytes;
+  }
+  // One complete quota reservation covers corrections and any standalone raw
+  // H2D preparation. Typed correction uploads require no CPU preparation.
+  const auto groups =
+      planCorrectionGroups(plan, max_corrections, arena_capacity);
+  for (const auto& group : groups) {
+    for (size_t index = 0; index < group.sizes.size(); ++index) {
+      auto& admission = admissions[group.begin + index];
+      admission.batch = group.batch;
+      admission.upload_bytes = static_cast<const JobPlanStepHostCompute*>(
+                                   plan.steps[group.begin + index].get())
+                                   ->prepareUploadSize(ctx, group.batch);
+    }
+  }
+  ctx.host_admission = reserveHostAdmission(host_tasks, staging_bytes);
+  // Claim a logical transaction with only a short physical mutex hold.
+  // Groups are acquired just in time: earlier consumers have already been
+  // admitted before a later group can wait for their leases to become free.
+  if (admission_test_probe) {
+    admission_test_probe->resources = ctx.resources;
+    admission_test_probe->ticket = ctx.host_admission;
+    admission_test_probe->requested_tasks = host_tasks;
+    admission_test_probe->requested_bytes = staging_bytes;
+  }
+  LaunchAdmissionTurn program_turn(plan.program_storage->admission);
+  LaunchAdmissionTurn producer_turn(
+      producerAdmissionState(producer, producer_handle), true);
+  PendingCorrectionCleanup pending_cleanup{ctx};
+  if (admission_test_probe) admission_test_probe->enterProducer();
+  size_t next_group = 0;
+  size_t group_begin = 0;
+  size_t group_end = 0;
+  flex::CorrectionReservationHandle active_group;
   for (size_t i = 0; i < plan.steps.size(); ++i) {
     const auto& step = plan.steps[i];
     const auto kind = classifyStep(*step);
-    // Group by operation kind: Prep also includes standalone H2D steps, which
-    // must not be collected as host corrections. Pin the role assumptions used
-    // by the routing below so new step variants cannot silently change them.
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(kind != StepKind::HostCompute ||
                                      step->role() == StreamRole::Prep);
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(kind != StepKind::Compute ||
                                      step->role() == StreamRole::Dev);
-    if (max_corrections > 0 && kind == StepKind::HostCompute &&
-        (i == 0 || classifyStep(*plan.steps[i - 1]) != StepKind::HostCompute)) {
-      size_t end = i + 1;
-      while (end < plan.steps.size() &&
-             classifyStep(*plan.steps[end]) == StepKind::HostCompute) {
-        ++end;
-      }
-      // Flex reports the supported correction count for the consuming stream.
-      // Keep the whole group on separate uploads when it cannot be batched.
-      ctx.batch_program_corrections =
-          end - i <= max_corrections && end < plan.steps.size() &&
-          classifyStep(*plan.steps[end]) == StepKind::Compute;
+    if (next_group < groups.size() && groups[next_group].begin == i) {
+      const auto& group = groups[next_group++];
+      active_group = producer_handle->reserveCorrections(group.sizes);
+      group_begin = group.begin;
+      group_end = group.begin + group.sizes.size();
+    }
+    if (kind == StepKind::HostCompute) {
+      ctx.batch_program_corrections = admissions[i].batch;
+      ctx.correction_reservation = active_group;
+      ctx.correction_index = i - group_begin;
+      ctx.correction_upload_bytes = admissions[i].upload_bytes;
     }
     const SpyreStream& target =
         (should_split && step->role() == StreamRole::Prep) ? s_prep : s_dev;
     step->construct(ctx, target);
+    if (kind == StepKind::HostCompute && admission_test_probe) {
+      admission_test_probe->afterHost();
+    }
+    ctx.correction_reservation.reset();
+    if (i + 1 == group_end) active_group.reset();
   }
   TORCH_CHECK(ctx.program_corrections.empty(),
               "Program correction has no consuming compute step");
+}
+
+DmaRejectionTestResult testRejectedDmaLifetimes(
+    const JobPlan& backing_plan, const std::string& kind,
+    const std::vector<at::Tensor>& args) {
+  JobPlan plan;
+  const JobPlan* target = &plan;
+  plan.program_storage = backing_plan.program_storage;
+  auto host = std::make_shared<HostBuffer>(128);
+  const auto& address = backing_plan.job_allocation.at(0);
+  const auto& chunk = address.chunks().at(0);
+  auto view = [&] {
+    return flex::CompositeAddress(
+        flex::Chunk(chunk.addr, 128, chunk.domain_id));
+  };
+  if (kind == "H2D") {
+    plan.steps.push_back(std::make_unique<JobPlanStepH2D>(host, view()));
+  } else if (kind == "D2HProgram") {
+    plan.steps.push_back(std::make_unique<JobPlanStepD2H>(view(), host, 128));
+  } else if (kind == "D2HTensor") {
+    plan.steps.push_back(
+        std::make_unique<JobPlanStepD2H>(uint64_t{0}, host, 128));
+  } else {
+    TORCH_CHECK(kind == "FinalD2H", "Unknown DMA rejection test kind");
+    TORCH_CHECK(std::getenv("FLEX_COMPUTE") &&
+                    std::string(std::getenv("FLEX_COMPUTE")) == "NULL" &&
+                    std::getenv("FLEX_DEVICE") &&
+                    std::string(std::getenv("FLEX_DEVICE")) == "MOCK1p0",
+                "Synthetic admission tests require MOCK1p0 and NULL compute");
+    target = &backing_plan;
+  }
+  // D2H itself has no host-preparation quota; the later H2D ensures its
+  // rejected params carry the same nonempty whole-launch ticket.
+  if (kind != "H2D") {
+    plan.steps.push_back(std::make_unique<JobPlanStepH2D>(host, view()));
+  }
+  AdmissionTestProbe probe;
+  probe.reject_h2d = kind != "FinalD2H";
+  probe.reject_d2h = true;
+  DmaRejectionTestResult result;
+  const auto stream = getCurrentStream();
+  {
+    ScopedAdmissionTestProbe observer(&probe);
+    try {
+      stream.launch(*target, args);
+    }
+    catch (const std::exception& error) {
+      result.error = error.what();
+    }
+  }
+  stream.synchronize();
+  if (get_hazard_tracker_enabled()) {
+    getHostComputeStreamById(kHostComputeStreamStartPerDevice, stream.device())
+        .synchronize();
+  }
+  result.resources_released = probe.resources.expired();
+  result.ticket_released = probe.ticket.expired();
+  result.ticket_reacquired = false;
+  // Avoid converting the expected pre-fix leak into a hanging regression.
+  if (result.ticket_released) {
+    auto replacement = stream.reserveHostAdmission(probe.requested_tasks,
+                                                   probe.requested_bytes);
+    result.ticket_reacquired = static_cast<bool>(replacement);
+  }
+  return result;
+}
+
+CrossProgramAdmissionTestResult testCrossProgramAdmission(
+    const JobPlan& first, const JobPlan& second) {
+  TORCH_CHECK(std::getenv("FLEX_COMPUTE") &&
+                  std::string(std::getenv("FLEX_COMPUTE")) == "NULL" &&
+                  std::getenv("FLEX_DEVICE") &&
+                  std::string(std::getenv("FLEX_DEVICE")) == "MOCK1p0",
+              "Synthetic admission tests require MOCK1p0 and NULL compute");
+  const auto stream = getCurrentStream();
+  const auto producer =
+      get_hazard_tracker_enabled()
+          ? getHostComputeStreamById(kHostComputeStreamStartPerDevice,
+                                     stream.device())
+          : stream;
+  flex::RuntimeStream* producer_handle;
+  size_t backend_capacity;
+  {
+    auto& pool = getStreamPool();
+    std::shared_lock<std::shared_mutex> lock(pool.mutex);
+    producer_handle = pool.stream_handle_map.at(producer.id());
+    backend_capacity =
+        pool.stream_handle_map.at(stream.id())->maxProgramCorrections();
+  }
+  stream.synchronize();
+  producer.synchronize();
+  CrossProgramAdmissionTestResult result{};
+  result.backend_capacity = backend_capacity;
+  result.arena_capacity = producer_handle->correctionArenaCapacity();
+  result.arena_busy_slots_before =
+      producer_handle->correctionArenaUsage().busy_slots;
+  AdmissionTestProbe first_probe, second_probe;
+  first_probe.pause_first_host = true;
+  second_probe.gate_before_groups = true;
+  auto first_ctx = SpyreStream::captureLaunchInputs(first, {});
+  auto second_ctx = SpyreStream::captureLaunchInputs(second, {});
+  std::thread first_thread, second_thread;
+  auto join = [&] {
+    first_probe.release(false);
+    second_probe.release(!result.producer_serialized);
+    if (first_thread.joinable()) first_thread.join();
+    if (second_thread.joinable()) second_thread.join();
+  };
+  try {
+    first_thread = std::thread([&] {
+      ScopedAdmissionTestProbe observer(&first_probe);
+      try {
+        stream.launch(first, std::move(first_ctx));
+      }
+      catch (const std::exception& error) {
+        result.first_error = error.what();
+      }
+      first_probe.finish();
+    });
+    {
+      std::unique_lock<std::mutex> lock(first_probe.mutex);
+      TORCH_CHECK(
+          first_probe.cv.wait_for(lock, std::chrono::seconds(10),
+                                  [&] {
+                                    return first_probe.first_host_paused ||
+                                           first_probe.finished;
+                                  }) &&
+              first_probe.first_host_paused,
+          "First launch did not reach the producer pause");
+    }
+    second_thread = std::thread([&] {
+      ScopedAdmissionTestProbe observer(&second_probe);
+      try {
+        stream.launch(second, std::move(second_ctx));
+      }
+      catch (const std::exception& error) {
+        result.second_error = error.what();
+      }
+      second_probe.finish();
+    });
+    {
+      std::unique_lock<std::mutex> lock(second_probe.mutex);
+      TORCH_CHECK(
+          second_probe.cv.wait_for(lock, std::chrono::seconds(10),
+                                   [&] {
+                                     return second_probe.producer_waiting ||
+                                            second_probe.producer_entered ||
+                                            second_probe.finished;
+                                   }),
+          "Second launch did not reach the producer turn");
+      result.producer_serialized =
+          second_probe.producer_waiting && !second_probe.producer_entered;
+    }
+    // The pre-fix B caller is gated before creating any arena request. Abort
+    // it on the expected red path so the test exposes ordering without hang.
+    join();
+  }
+  catch (...) {
+    join();
+    throw;
+  }
+  stream.synchronize();
+  producer.synchronize();
+  result.compound_computes =
+      first_probe.compound_computes + second_probe.compound_computes;
+  result.separate_h2d = first_probe.separate_h2d + second_probe.separate_h2d;
+  for (const JobPlan* plan : {&first, &second}) {
+    const auto* readback =
+        dynamic_cast<const JobPlanStepD2H*>(plan->steps.back().get());
+    TORCH_CHECK(readback, "Admission test plan requires a final D2H readback");
+    const auto buffer = readback->hostBuffer();
+    result.readbacks.emplace_back(static_cast<const char*>(buffer->data()),
+                                  buffer->size());
+  }
+  const auto usage = producer_handle->correctionArenaUsage();
+  result.arena_busy_slots = usage.busy_slots;
+  result.arena_waiting_groups = usage.waiting_groups;
+  result.scheduler_pending_tasks = flex::RuntimeContext::getInstance()
+                                       ->asyncHostStats()
+                                       .scheduler_pending_tasks;
+  return result;
 }
 
 void initializeStreamPoolImpl(c10::DeviceIndex device_index) {

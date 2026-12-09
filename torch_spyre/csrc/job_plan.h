@@ -19,10 +19,12 @@
 #include <sys/mman.h>
 #include <torch/types.h>
 
+#include <condition_variable>
 #include <cstdint>
 #include <flex/flex.hpp>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -249,7 +251,7 @@ enum class SymbolicArgKind : int32_t {
  *
  * Fields:
  *   kind       – how to resolve the value.
- *   tensor_id  – index into LaunchContext::inputs_outputs.
+ *   tensor_id  – index into the launch's tensor arguments.
  *   dim_index  – for kDimension: which dimension of that tensor.
  *                for kAddress:   unused (set to -1 by convention).
  *   value      – unused by kAddress and kDimension, left at -1 for them.
@@ -287,17 +289,33 @@ struct SymbolicArg {
 };
 
 /**
- * @brief Context passed to JobPlanStep::construct() at launch time
- *
- * Carries runtime data available at LaunchKernel time that was not available
- * during PrepareKernel.
+ * @brief Shared program allocation ownership and complete-launch admission.
  */
+struct LaunchAdmissionState {
+  std::mutex admission_mutex;
+  std::condition_variable admission_cv;
+  bool admission_active = false;
+};
+
+struct ProgramStorage {
+  std::vector<c10::DataPtr> allocations;
+  std::shared_ptr<LaunchAdmissionState> admission =
+      std::make_shared<LaunchAdmissionState>();
+};
+
+struct LaunchResources {
+  std::shared_ptr<ProgramStorage> program;
+  std::vector<c10::Storage> tensor_storage;
+  std::vector<std::shared_ptr<const flex::CompositeAddress>> tensor_addresses;
+  std::shared_ptr<c10::DataPtr> dynamic_alloc;
+};
+
+// Metadata and native storage captured before releasing the GIL at admission.
 struct LaunchContext {
   /**
-   * @brief at::Tensor list of inputs and outputs
-   *
+   * @brief Allocation owners and copied tensor address descriptors.
    */
-  const std::vector<at::Tensor>& inputs_outputs;
+  std::shared_ptr<LaunchResources> resources;
 
   /**
    * @brief Per-argument typed symbolic payload (optional).
@@ -312,8 +330,13 @@ struct LaunchContext {
    * for existing callers that pass no payload.
    */
   std::vector<SymbolicArg> symbolic_args;
+  std::vector<flex::HostComputeArg> resolved_symbolic_args;
   bool batch_program_corrections = false;
   std::vector<flex::ProgramCorrection> program_corrections;
+  flex::CorrectionReservationHandle correction_reservation;
+  size_t correction_index = 0;
+  size_t correction_upload_bytes = 0;
+  flex::HostAdmissionHandle host_admission;
 
   /**
    * @brief Device memory for the job's dynamic region (optional)
@@ -473,6 +496,13 @@ class JobPlanStepH2D final : public JobPlanStep {
 
   void write(std::ostream& os) const override;
 
+  size_t transferSize() const {
+    TORCH_CHECK(device_address_.total_size() > 0 &&
+                    device_address_.total_size() <= host_buffer_->size(),
+                "H2D transfer exceeds its host buffer capacity");
+    return device_address_.total_size();
+  }
+
  private:
   std::shared_ptr<HostBuffer> host_buffer_;
   void* host_address_;  // host_buffer_->data()
@@ -529,6 +559,10 @@ class JobPlanStepD2H final : public JobPlanStep {
   void construct(LaunchContext& ctx, const SpyreStream& stream) const override;
 
   void write(std::ostream& os) const override;
+
+  std::shared_ptr<HostBuffer> hostBuffer() const {
+    return host_buffer_;
+  }
 
  private:
   std::variant<flex::CompositeAddress, Dmva> device_address_;
@@ -589,10 +623,8 @@ class JobPlanStepCompute final : public JobPlanStep {
  * @brief Host-side computation step (e.g., program correction)
  *
  * Stores compiler metadata (Hcm) and the destination device address for the
- * correction blob.  construct() builds a producer lambda (one of four cases
- * depending on input source), calls it to allocate + fill a RaiiBuffer, then
- * launches the correction H2D — both produce and transfer happen in one step,
- * retiring the shared output_buffer_ pin.
+ * correction blob. construct() admits an owned producer and its full or
+ * prefix H2D consumer without reading unfinished correction bytes.
  *
  * The RaiiBuffer produced at launch time carries the correction bytes; the
  * adjacent DataTransfer H2D is collapsed into this step by the builder.
@@ -622,10 +654,12 @@ class JobPlanStepHostCompute final : public JobPlanStep {
                          flex::CompositeAddress device_address,
                          const void* input_buffer, std::vector<int64_t> ishape,
                          size_t address_table_bytes = 0,
-                         std::vector<bool> reads_input = {})
+                         std::vector<bool> reads_input = {},
+                         std::shared_ptr<const void> input_owner = nullptr)
       : correction_size_(correction_size),
         device_address_(std::move(device_address)),
         input_buffer_(input_buffer),
+        input_owner_(std::move(input_owner)),
         ishape_(std::move(ishape)),
         address_table_bytes_(address_table_bytes),
         reads_input_(std::move(reads_input)) {
@@ -657,6 +691,13 @@ class JobPlanStepHostCompute final : public JobPlanStep {
   void construct(LaunchContext& ctx, const SpyreStream& stream) const override;
 
   void write(std::ostream& os) const override;
+
+  size_t correctionSize() const {
+    return correction_size_;
+  }
+  size_t prepareUploadSize(const LaunchContext& ctx, bool batch) const;
+  std::shared_ptr<flex::HostComputeBuffer> produce(
+      const LaunchContext& ctx, const SpyreStream& stream) const;
 
   /**
    * @brief Resolve a symbolic_args payload to a vector of HostComputeArgs.
@@ -691,18 +732,17 @@ class JobPlanStepHostCompute final : public JobPlanStep {
 
   /**
    * @brief Upload the first @p bytes of @p buffer to the correction region
-   * through a buffer from the pinned staging cache, so the DMA reads
-   * pre-mapped memory instead of going through flex's shadow copy of a raw
-   * host pointer. Returns false, having uploaded nothing, when no pinned
-   * staging buffer can be had, and the caller then uploads the whole
-   * correction.
+   * through a typed view of the original correction lease. Pinned-cache
+   * availability and fallback are decided before the admission mutex.
    */
   bool uploadPrefix(const SpyreStream& stream,
-                    const flex::HostComputeBuffer& buffer, size_t bytes) const;
+                    std::shared_ptr<flex::HostComputeBuffer> buffer,
+                    size_t bytes, const LaunchContext& ctx) const;
 
   size_t correction_size_;  ///< byte count of the correction blob
   flex::CompositeAddress device_address_;  ///< device destination for H2D
-  const void* input_buffer_;  // Non-owning pointer (JobPlan owns the buffer)
+  const void* input_buffer_;  // Backed by input_owner_ when nonnull.
+  std::shared_ptr<const void> input_owner_;
   std::vector<int64_t> ishape_;
   size_t address_table_bytes_ = 0;  ///< the table leading the blob, 0 unknown
   std::vector<bool> reads_input_;   ///< input slots the definitions read
@@ -716,7 +756,7 @@ class JobPlanStepHostCompute final : public JobPlanStep {
   /// at or below it faster at every count (declared at 256 pages, 852 KB).
   /// TODO(#3629): goes with the cut once the correction arena lands.
   static constexpr size_t kMaxPrefixCorrectionBytes = size_t{1} << 20;
-  std::unique_ptr<flex::HostComputeHandle>
+  std::shared_ptr<flex::HostComputeHandle>
       handle_;  ///< handle to the host compute operation
 };
 
@@ -772,13 +812,9 @@ struct JobPlan {
   std::vector<std::unique_ptr<JobPlanStep>> steps;
 
   /**
-   * @brief vector of CompositeAddress with the first being the owning
-   * CompositeAddress of the program binary, and conditionally program
-   * correction data and spillover tensor data, and the rest being the
-   * non-owning CompositeAddress of each program.
-   *
-   * The JobPlan owns this address and is responsible for its lifetime. When the
-   * JobPlan is destroyed, the memory is freed.
+   * @brief Non-owning address views of the full static allocation and each
+   * program. program_storage owns the original c10::DataPtr allocations and
+   * remains alive through the final launched consumer.
    *
    * Set during PrepareKernel when it's loaded to device memory. Empty for pure
    * DMA JobPlans (e.g., tensor .to(device)) that don't involve compute
@@ -821,7 +857,19 @@ struct JobPlan {
    * Allocated and deallocated per JobPlan execution.
    */
   size_t dynamic_size = 0;
+  std::shared_ptr<ProgramStorage> program_storage =
+      std::make_shared<ProgramStorage>();
 };
+
+struct CorrectionGroup {
+  size_t begin;
+  std::vector<size_t> sizes;
+  bool batch;
+};
+
+std::vector<CorrectionGroup> planCorrectionGroups(const JobPlan& plan,
+                                                  size_t backend_capacity,
+                                                  size_t arena_capacity);
 
 /**
  * @brief Stream output operator for JobPlan

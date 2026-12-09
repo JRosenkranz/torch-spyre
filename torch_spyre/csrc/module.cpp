@@ -26,7 +26,8 @@
 #include <util/sendefs/sendefs.h>
 
 #include <cstdint>
-#include <cstdlib>     // std::getenv
+#include <cstdlib>  // std::getenv
+#include <exception>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <flex/flex.hpp>
 #include <iostream>
@@ -808,11 +809,30 @@ PYBIND11_MODULE(_C, m) {
   // of the time goes to turning the host data into the device format.
   // spyre_copy_from does not use any Python object.
   m.def("copy_tensor", &spyre::spyre_copy_from,
-        "Copy tensor between host and device using DMA. A non_blocking H2D "
-        "copy returns before the DMA completes: a pageable source may be "
-        "modified at once, a pinned one only after synchronize().",
+        "Copy tensor between host and device using DMA. Pageable "
+        "non_blocking H2D is a CPU-value copy: input bytes must already be "
+        "valid and stable at entry, and are captured before return. The "
+        "original may then be modified or dropped. Pinned and blocking H2D "
+        "borrow input until its ordered read completes; an event or stream "
+        "predecessor may produce that input. non_blocking=False synchronizes.",
         py::arg("self"), py::arg("dst"), py::arg("non_blocking") = false,
         py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "copy_tensor_ready",
+      [](const at::Tensor& self, const at::Tensor& dst, bool non_blocking) {
+        TORCH_CHECK(self.is_cpu() && dst.is_privateuseone(),
+                    "copy_tensor_ready requires a CPU source and Spyre "
+                    "destination");
+        spyre::H2DSourcePolicyScope scope(flex::H2DSourcePolicy::SnapshotReady);
+        return spyre::spyre_copy_from(self, dst, non_blocking);
+      },
+      "Copy an explicitly ready CPU value to Spyre using DMA. Input bytes "
+      "must be valid and stable at entry, with no pending stream/event "
+      "producer. Checked source bytes are captured before return, including "
+      "pinned input; the original may then be modified or dropped. "
+      "non_blocking=False also waits for DMA completion.",
+      py::arg("self"), py::arg("dst"), py::arg("non_blocking") = false,
+      py::call_guard<py::gil_scoped_release>());
 
   // Single KV page copy
   m.def("copy_kv_page_raw", &spyre::copy_kv_page_raw,
@@ -1064,55 +1084,233 @@ PYBIND11_MODULE(_C, m) {
         "Empty string disables registration.\n\n"
         "Returns:\n"
         "    Prepared JobPlan ready for execution");
-  // Bind the current-stream overload (resolves the current stream internally).
-  // Without symbolic_args (back-compat, empty payload → legacy address loop).
   m.def(
       "launch_jobplan",
-      static_cast<void (*)(  // NOLINT(whitespace/parens)
-          const spyre::JobPlan&, const std::vector<at::Tensor>&,
-          std::vector<spyre::SymbolicArg>)>(&spyre::launchJobPlan),
+      [](const spyre::JobPlan& plan, const std::vector<at::Tensor>& args,
+         std::vector<spyre::SymbolicArg> symbolic_args) {
+        auto ctx = spyre::SpyreStream::captureLaunchInputs(
+            plan, args, std::move(symbolic_args));
+        const auto stream = spyre::getCurrentStream();
+        py::gil_scoped_release release;
+        stream.launch(plan, std::move(ctx));
+      },
       py::arg("job_plan"), py::arg("args"),
       py::arg("symbolic_args") = std::vector<spyre::SymbolicArg>{},
-      "Launch a prepared JobPlan with the given tensor arguments.\n\n"
-      "Args:\n"
-      "    job_plan: The JobPlan to execute\n"
-      "    args: Sequence of input/output tensors\n"
-      "    symbolic_args: Optional typed per-symbol payload. When non-empty,\n"
-      "        JobPlanStepHostCompute resolves each correction slot by kind\n"
-      "        rather than blindly iterating tensors. Empty (default)\n"
-      "        preserves today's legacy behavior.");
+      "Launch a prepared JobPlan with owned tensor storage and copied symbolic "
+      "arguments, releasing the GIL for admission.");
 
-  // Test-only seam: runs a single HostCompute on the current stream and returns
-  // the produced correction bytes. A HostCompute-only plan cannot go through
-  // prepare_kernel (the validator requires a following Compute, and executing
-  // a Compute from a mock SpyreCode faults the device), so this drives the
-  // same flex path JobPlanStepHostCompute::construct uses (Case 2: no input
-  // buffer, no address args) directly. The "_" prefix signals this is not part
-  // of the stable public API.
+  // Test-only reader seams retain exclusively native objects. The returned
+  // buffer can outlive params, the prepared handle and the caller's lists.
+  auto prepare_host_compute = [](const std::string& hcm_json) {
+    auto hcm = std::make_unique<Hcm>();
+    TORCH_CHECK(hcm->importJsonStr(hcm_json), "Failed to import Hcm");
+    return std::shared_ptr<flex::HostComputeHandle>(
+        flex::createHostComputeHandle(std::move(hcm)));
+  };
+  auto enqueue_host_compute =
+      [](std::shared_ptr<flex::HostComputeHandle> handle,
+         size_t correction_size, std::vector<int64_t> args,
+         std::optional<std::vector<int64_t>> input_values) {
+        std::shared_ptr<const std::vector<int64_t>> input;
+        if (input_values) {
+          input = std::make_shared<const std::vector<int64_t>>(
+              std::move(*input_values));
+        }
+        std::vector<flex::HostComputeArg> captured;
+        captured.reserve(args.size());
+        for (int64_t value : args) captured.push_back(value);
+        std::unique_ptr<flex::HostComputeParams,
+                        decltype(&flex::destroyHostComputeParams)>
+            params(
+                flex::createHostComputeParams(handle.get(), correction_size,
+                                              input.get(), std::move(captured)),
+                flex::destroyHostComputeParams);
+        params->owned_handle = std::move(handle);
+        params->input_owner = std::move(input);
+        const auto stream = spyre::getCurrentStream();
+        py::gil_scoped_release release;
+        return std::shared_ptr<flex::HostComputeBuffer>(
+            stream.launchHostCompute(params.get()),
+            flex::destroyHostComputeBuffer);
+      };
+  auto read_host_compute = [](std::shared_ptr<flex::HostComputeBuffer> buffer) {
+    {
+      py::gil_scoped_release release;
+      buffer->waitReady();
+    }
+    return py::bytes(static_cast<const char*>(buffer->data()), buffer->size());
+  };
+  py::class_<flex::HostComputeHandle, std::shared_ptr<flex::HostComputeHandle>>(
+      m, "_HostComputeHandle");
+  py::class_<flex::HostComputeBuffer, std::shared_ptr<flex::HostComputeBuffer>>(
+      m, "_HostComputeResult")
+      .def("size", &flex::HostComputeBuffer::size)
+      .def("is_ready", &flex::HostComputeBuffer::isReady)
+      .def("is_settled", &flex::HostComputeBuffer::isSettled)
+      .def("bytes", read_host_compute);
+  m.def("_prepare_host_compute", prepare_host_compute, py::arg("hcm_json"));
+  m.def("_enqueue_host_compute", enqueue_host_compute, py::arg("handle"),
+        py::arg("correction_size"), py::arg("args") = std::vector<int64_t>{},
+        py::arg("input_values") = std::nullopt);
+  m.def(
+      "_enqueue_jobplan_host_compute",
+      [](const spyre::JobPlan& plan, size_t step_index,
+         const std::vector<at::Tensor>& args,
+         std::vector<spyre::SymbolicArg> symbolic_args) {
+        TORCH_CHECK(step_index < plan.steps.size(), "Step index out of range");
+        const auto* step = dynamic_cast<const spyre::JobPlanStepHostCompute*>(
+            plan.steps[step_index].get());
+        TORCH_CHECK(step, "Step is not HostCompute");
+        auto ctx = spyre::SpyreStream::captureLaunchInputs(
+            plan, args, std::move(symbolic_args));
+        const auto stream = spyre::getCurrentStream();
+        py::gil_scoped_release release;
+        return step->produce(ctx, stream);
+      },
+      py::arg("plan"), py::arg("step_index"),
+      py::arg("args") = std::vector<at::Tensor>{},
+      py::arg("symbolic_args") = std::vector<spyre::SymbolicArg>{});
   m.def(
       "_host_compute_bytes",
-      [](const std::string& hcm_json, size_t correction_size) {
-        auto hcm = std::make_unique<Hcm>();
-        TORCH_CHECK(hcm->importJsonStr(hcm_json), "Failed to import Hcm");
-        auto handle = flex::createHostComputeHandle(std::move(hcm));
-        auto* params = flex::createHostComputeParams(
-            handle.get(), correction_size, /*input_buffer=*/nullptr, {});
-        struct Guard {
-          flex::HostComputeParams* p;
-          ~Guard() {
-            flex::destroyHostComputeParams(p);
+      [prepare_host_compute, enqueue_host_compute, read_host_compute](
+          const std::string& hcm_json, size_t correction_size,
+          std::vector<int64_t> args, bool isolated) {
+        auto handle = prepare_host_compute(hcm_json);
+        if (!isolated) {
+          return read_host_compute(
+              enqueue_host_compute(std::move(handle), correction_size,
+                                   std::move(args), std::nullopt));
+        }
+        // Error-only tests use an untracked stream outside the persistent
+        // Python pool. Its lifetime belongs to this caller, never a worker.
+        spyre::getCurrentStream();
+        auto* context = flex::RuntimeContext::getInstance();
+        std::vector<flex::HostComputeArg> captured;
+        for (int64_t value : args) captured.push_back(value);
+        std::unique_ptr<flex::HostComputeParams,
+                        decltype(&flex::destroyHostComputeParams)>
+            params(flex::createHostComputeParams(handle.get(), correction_size,
+                                                 nullptr, std::move(captured)),
+                   flex::destroyHostComputeParams);
+        params->owned_handle = std::move(handle);
+        std::shared_ptr<flex::HostComputeBuffer> buffer;
+        std::exception_ptr failure;
+        {
+          py::gil_scoped_release release;
+          auto* stream = context->createStream();
+          try {
+            buffer.reset(stream->launchOperation(params.get()),
+                         flex::destroyHostComputeBuffer);
+            buffer->waitReady();
           }
-        } guard{params};
-        std::unique_ptr<flex::HostComputeBuffer,
-                        decltype(&flex::destroyHostComputeBuffer)>
-            buffer(spyre::getCurrentStream().launchHostCompute(params),
-                   flex::destroyHostComputeBuffer);
+          catch (...) {
+            failure = std::current_exception();
+          }
+          try {
+            context->destroyStream(stream);
+          }
+          catch (...) {
+            if (!failure) failure = std::current_exception();
+          }
+        }
+        if (failure) std::rethrow_exception(failure);
         return py::bytes(static_cast<const char*>(buffer->data()),
                          buffer->size());
       },
       py::arg("hcm_json"), py::arg("correction_size"),
-      "Test-only: run one HostCompute (no args) and return the produced "
+      py::arg("args") = std::vector<int64_t>{}, py::arg("isolated") = false,
+      "Test-only: run one owned HostCompute and return its exact logical "
       "bytes.");
+
+  m.def("async_host_stats", []() {
+    const auto stats = flex::RuntimeContext::getInstance()->asyncHostStats();
+    py::dict result;
+    result["async_enabled"] = stats.async_enabled;
+    result["async_dma_prep_enabled"] = stats.async_dma_prep_enabled;
+    result["host_threads"] = stats.host_threads;
+    result["host_queue_depth"] = stats.host_queue_depth;
+    result["pending_task_limit"] = stats.pending_task_limit;
+    result["staging_byte_limit"] = stats.staging_byte_limit;
+    result["corrections_inline"] = stats.corrections_inline;
+    result["corrections_queued"] = stats.corrections_queued;
+    result["corrections_completed"] = stats.corrections_completed;
+    result["corrections_failed"] = stats.corrections_failed;
+    result["dma_prep_inline"] = stats.dma_prep_inline;
+    result["dma_prep_queued"] = stats.dma_prep_queued;
+    result["dma_prep_completed"] = stats.dma_prep_completed;
+    result["dma_prep_failed"] = stats.dma_prep_failed;
+    result["dma_prep_backend"] = stats.dma_prep_backend;
+    result["backend_handoffs"] = stats.backend_handoffs;
+    result["scheduler_pending_tasks"] = stats.scheduler_pending_tasks;
+    result["host_queued_tasks"] = stats.host_queued_tasks;
+    result["host_active_tasks"] = stats.host_active_tasks;
+    result["active_host_streams"] = stats.active_host_streams;
+    result["backend_queued_tasks"] = stats.backend_queued_tasks;
+    result["backend_active_tasks"] = stats.backend_active_tasks;
+    result["staging_bytes"] = stats.staging_bytes;
+    result["peak_staging_bytes"] = stats.peak_staging_bytes;
+    return result;
+  });
+  m.def(
+      "_test_rejected_dma_lifetimes",
+      [](const spyre::JobPlan& plan, const std::string& kind,
+         const std::vector<at::Tensor>& args) {
+        spyre::DmaRejectionTestResult receipt;
+        {
+          py::gil_scoped_release release;
+          receipt = spyre::testRejectedDmaLifetimes(plan, kind, args);
+        }
+        py::dict result;
+        result["error"] = receipt.error;
+        result["resources_released"] = receipt.resources_released;
+        result["ticket_released"] = receipt.ticket_released;
+        result["ticket_reacquired"] = receipt.ticket_reacquired;
+        return result;
+      },
+      py::arg("plan"), py::arg("kind"), py::arg("args"));
+  m.def(
+      "_test_cross_program_admission",
+      [](const spyre::JobPlan& first, const spyre::JobPlan& second) {
+        spyre::CrossProgramAdmissionTestResult receipt;
+        {
+          py::gil_scoped_release release;
+          receipt = spyre::testCrossProgramAdmission(first, second);
+        }
+        py::dict result;
+        result["producer_serialized"] = receipt.producer_serialized;
+        result["first_error"] = receipt.first_error;
+        result["second_error"] = receipt.second_error;
+        py::list readbacks;
+        for (const auto& bytes : receipt.readbacks)
+          readbacks.append(py::bytes(bytes));
+        result["readbacks"] = readbacks;
+        result["arena_busy_slots_before"] = receipt.arena_busy_slots_before;
+        result["arena_busy_slots"] = receipt.arena_busy_slots;
+        result["arena_waiting_groups"] = receipt.arena_waiting_groups;
+        result["scheduler_pending_tasks"] = receipt.scheduler_pending_tasks;
+        result["backend_capacity"] = receipt.backend_capacity;
+        result["arena_capacity"] = receipt.arena_capacity;
+        result["compound_computes"] = receipt.compound_computes;
+        result["separate_h2d"] = receipt.separate_h2d;
+        return result;
+      },
+      py::arg("first"), py::arg("second"));
+  m.def(
+      "_test_jobplan_correction_groups",
+      [](const spyre::JobPlan& plan, size_t backend_capacity,
+         size_t arena_capacity) {
+        py::list result;
+        for (const auto& group : spyre::planCorrectionGroups(
+                 plan, backend_capacity, arena_capacity)) {
+          py::dict entry;
+          entry["begin"] = group.begin;
+          entry["sizes"] = group.sizes;
+          entry["batch"] = group.batch;
+          result.append(entry);
+        }
+        return result;
+      },
+      py::arg("plan"), py::arg("backend_capacity"), py::arg("arena_capacity"));
 
   // Test-only seam: exposes JobPlanStepHostCompute::resolveSymbolicArgs so
   // that Python tests can verify what each correction slot resolves to without

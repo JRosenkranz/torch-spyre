@@ -22,6 +22,7 @@ from unittest import mock
 
 import torch
 import torch.nn as nn
+import torch_spyre
 from torch.testing._internal.common_utils import (
     TestCase,
     instantiate_parametrized_tests,
@@ -67,6 +68,107 @@ class TestLoadModelToSpyre(TestCase):
 
     def setUp(self):
         torch.manual_seed(0xAFFE)
+
+    @requires_spyre
+    def test_source_ready_upload_scope_restores_after_exception(self):
+        """A nested borrowed upload and a failed ready scope cannot leak readiness."""
+        from torch_spyre.model_utils import source_ready_uploads
+
+        torch.spyre.synchronize()
+        before = torch_spyre._C.async_host_stats()
+        source = torch.arange(64, dtype=torch.float16)
+        outputs = []
+        with self.assertRaisesRegex(RuntimeError, "leave ready scope"):
+            with source_ready_uploads():
+                outputs.append(_dma_to_spyre_default(source))
+                with source_ready_uploads(False):
+                    outputs.append(_dma_to_spyre_default(source))
+                raise RuntimeError("leave ready scope")
+        outputs.append(_dma_to_spyre_default(source))
+        torch.spyre.synchronize()
+        after = torch_spyre._C.async_host_stats()
+        if not after["async_dma_prep_enabled"]:
+            self.assertEqual(after["dma_prep_inline"] - before["dma_prep_inline"], 1)
+            self.assertEqual(after["dma_prep_backend"] - before["dma_prep_backend"], 2)
+        for output in outputs:
+            torch.testing.assert_close(output.cpu(), source, atol=0, rtol=0)
+
+    @requires_spyre
+    def test_source_ready_scope_covers_dma_layout_helpers(self):
+        """The ready declaration reaches each final layout-helper DMA boundary."""
+        from torch_spyre.model_utils import (
+            _dma_to_spyre_fp8_kernel,
+            source_ready_uploads,
+            zeros_qfp8wt,
+        )
+
+        torch.spyre.synchronize()
+        before = torch_spyre._C.async_host_stats()
+        with source_ready_uploads():
+            outputs = [
+                _dma_to_spyre_default(torch.zeros(64, dtype=torch.float16)),
+                _dma_to_spyre_dim_order_swapped(
+                    torch.zeros(128, 128, dtype=torch.float16)
+                ),
+                _dma_to_spyre_indirect_access(
+                    torch.zeros(64, 128, dtype=torch.float16)
+                ),
+                _dma_to_spyre_fp8_kernel(
+                    torch.zeros(128, 64, dtype=torch.float8_e4m3fn)
+                ),
+                zeros_qfp8wt((128, 64)),
+                zeros_qfp8wt((2, 128, 64)),
+                dma_moe_expert_weight_to_spyre(
+                    torch.zeros(3, 64, 128, dtype=torch.float16)
+                ),
+                dma_moe_per_expert_scale_to_spyre(torch.zeros(3, dtype=torch.float16)),
+            ]
+        torch.spyre.synchronize()
+        after = torch_spyre._C.async_host_stats()
+        placement = (
+            "dma_prep_queued" if after["async_dma_prep_enabled"] else "dma_prep_inline"
+        )
+        self.assertEqual(after[placement] - before[placement], 8)
+        for output in outputs:
+            self.assertIsNotNone(output)
+            self.assertEqual(torch.count_nonzero(output.cpu().float()).item(), 0)
+
+    @parametrize("num_threads", [1, 4])
+    @parametrize("declaration", ["borrowed", "argument", "scope"])
+    @requires_spyre
+    def test_source_ready_policy_survives_upload_threads(
+        self, num_threads, declaration
+    ):
+        """Each upload owner carries the caller's policy into its helper thread."""
+        from torch_spyre.model_utils import source_ready_uploads
+
+        model = nn.Sequential(
+            *(nn.Linear(128, 128, dtype=torch.float16) for _ in range(4))
+        )
+        model.register_buffer("table", torch.arange(64, dtype=torch.float16))
+        expected = {
+            name: value.detach().clone() for name, value in model.state_dict().items()
+        }
+        torch.spyre.synchronize()
+        before = torch_spyre._C.async_host_stats()
+        if declaration == "scope":
+            with source_ready_uploads():
+                load_model_to_spyre(model, num_threads=num_threads)
+        else:
+            load_model_to_spyre(
+                model, num_threads=num_threads, source_ready=declaration == "argument"
+            )
+        torch.spyre.synchronize()
+        after = torch_spyre._C.async_host_stats()
+        if not after["async_dma_prep_enabled"]:
+            placement = (
+                "dma_prep_backend" if declaration == "borrowed" else "dma_prep_inline"
+            )
+            self.assertEqual(after[placement] - before[placement], 9)
+        for name, value in model.state_dict().items():
+            torch.testing.assert_close(
+                value.cpu(), expected[name], rtol=DLFLOAT16_RTOL, atol=DLFLOAT16_ATOL
+            )
 
     # ── core layout (issue #1339) ──────────────────────────────────
 
