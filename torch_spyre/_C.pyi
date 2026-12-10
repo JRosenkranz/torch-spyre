@@ -36,6 +36,7 @@ __all__: list[str] = [
     "stream_get_error",
     "stream_get_error_string",
     "synchronize",
+    "async_host_stats",
     "as_strided_with_layout",
     "reinterpret_tensor_with_layout",
     "CompositeChunkInfo",
@@ -43,6 +44,7 @@ __all__: list[str] = [
     "get_composite_address",
     "empty_with_layout",
     "copy_tensor",
+    "copy_tensor_ready",
     "copy_kv_page_raw",
     "fill_tensor",
     "encode_constant",
@@ -361,6 +363,10 @@ def synchronize(device: torch.device | None = None) -> None:
     """
     ...
 
+def async_host_stats() -> dict[str, bool | int]:
+    """Return async host configuration, task counters and resource usage."""
+    ...
+
 def as_strided_with_layout(
     arg0: torch.Tensor,
     arg1: tuple[int, ...],
@@ -425,6 +431,17 @@ def copy_tensor(
 
     Args:
         self or dst: one of that must be on spyre device
+    """
+    ...
+
+def copy_tensor_ready(
+    self: torch.Tensor, dst: torch.Tensor, non_blocking: bool = False
+) -> torch.Tensor:
+    """
+    Copy already-ready CPU bytes to Spyre, capturing them before return.
+
+    The source must have no pending producer. A blocking call also waits
+    for DMA completion.
     """
     ...
 
